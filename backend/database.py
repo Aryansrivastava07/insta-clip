@@ -30,7 +30,7 @@ def get_prisma():
 def init_db():
     """Initializes SQLite if not using Prisma, or connects to Prisma."""
     if USE_PRISMA:
-        print("[DB] Using Prisma Cloud Database:", DATABASE_URL.split("@")[-1] if "@" in DATABASE_URL else "configured")
+        print("[DB] Using PostgreSQL via Prisma")
         get_prisma()
         return
 
@@ -86,6 +86,18 @@ def init_db():
     );
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS job_workspaces (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0,
+            content TEXT NOT NULL DEFAULT '{}'
+        )
+    """)
+
+    if "job_data" not in {r[1] for r in cursor.execute("PRAGMA table_info(reels)")}:
+        cursor.execute("ALTER TABLE reels ADD COLUMN job_data TEXT")
+    if "posted_on" not in {r[1] for r in cursor.execute("PRAGMA table_info(reels)")}:
+        cursor.execute("ALTER TABLE reels ADD COLUMN posted_on TEXT")
     conn.commit()
     conn.close()
 
@@ -208,7 +220,9 @@ def db_save_reel(
     on_screen_text: str,
     tags: str,
     thumbnail_url: Optional[str],
-    embedding: str
+    embedding: str,
+    job_data: Optional[str] = None,
+    posted_on: Optional[str] = None
 ) -> bool:
     if USE_PRISMA:
         db = get_prisma()
@@ -218,6 +232,7 @@ def db_save_reel(
                 data={
                     "create": {
                         "user_id": user_id,
+                        "posted_on": posted_on,
                         "reel_id": reel_id,
                         "reel_url": reel_url,
                         "creator_username": creator_username,
@@ -228,8 +243,11 @@ def db_save_reel(
                         "tags": tags,
                         "thumbnail_url": thumbnail_url,
                         "embedding": embedding,
+                        "job_data": job_data,
                     },
                     "update": {
+                        **({"posted_on": posted_on} if posted_on else {}),
+                        "job_data": job_data,
                         "summary": summary,
                         "transcript": transcript,
                         "on_screen_text": on_screen_text,
@@ -250,18 +268,20 @@ def db_save_reel(
             cursor.execute("""
             INSERT INTO reels (
                 user_id, reel_id, reel_url, creator_username, caption,
-                summary, transcript, on_screen_text, tags, thumbnail_url, embedding
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                summary, transcript, on_screen_text, tags, thumbnail_url, embedding, job_data, posted_on
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, reel_id) DO UPDATE SET
                 summary=excluded.summary,
                 transcript=excluded.transcript,
                 on_screen_text=excluded.on_screen_text,
                 tags=excluded.tags,
                 thumbnail_url=COALESCE(excluded.thumbnail_url, reels.thumbnail_url),
-                embedding=excluded.embedding
+                embedding=excluded.embedding,
+                job_data=excluded.job_data,
+                posted_on=COALESCE(excluded.posted_on, reels.posted_on)
             """, (
                 user_id, reel_id, reel_url, creator_username, caption,
-                summary, transcript, on_screen_text, tags, thumbnail_url, embedding
+                summary, transcript, on_screen_text, tags, thumbnail_url, embedding, job_data, posted_on
             ))
             conn.commit()
             return True
@@ -292,6 +312,8 @@ def db_get_user_reels(user_id: int, tag_filter: Optional[str] = None) -> List[Di
                 "tags": r.tags,
                 "thumbnail_url": r.thumbnail_url,
                 "embedding": r.embedding,
+                "job_data": r.job_data,
+                "posted_on": r.posted_on,
                 "created_at": str(r.created_at)
             }
             for r in reels
@@ -312,6 +334,20 @@ def db_get_user_reels(user_id: int, tag_filter: Optional[str] = None) -> List[Di
         rows = cursor.fetchall()
         conn.close()
         return [dict(r) for r in rows]
+
+def db_save_post_date(user_id: int, reel_id: str, posted_on: str):
+    if USE_PRISMA:
+        get_prisma().reel.update_many(where={"user_id": user_id, "reel_id": reel_id, "posted_on": None},
+                                      data={"posted_on": posted_on})
+        return
+    conn = get_sqlite_conn()
+    try:
+        with conn:
+            conn.execute("UPDATE reels SET posted_on=? WHERE user_id=? AND reel_id=? AND posted_on IS NULL",
+                         (posted_on, user_id, reel_id))
+    finally:
+        conn.close()
+
 
 def db_delete_reel(user_id: int, reel_id: str) -> bool:
     if USE_PRISMA:

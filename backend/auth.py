@@ -25,6 +25,7 @@ elif os.path.exists(SECRET_KEY_PATH):
     with open(SECRET_KEY_PATH, "r", encoding="utf-8") as f:
         JWT_SECRET = f.read().strip()
 else:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     JWT_SECRET = secrets.token_hex(32)
     with open(SECRET_KEY_PATH, "w", encoding="utf-8") as f:
         f.write(JWT_SECRET)

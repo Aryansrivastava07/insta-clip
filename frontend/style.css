@@ -673,3 +673,41 @@ body {
     padding: 24px 20px;
   }
 }
+.job-filters {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 16px 0;
+}
+.job-filters label { display: grid; flex: 1 1 125px; gap: 6px; color: var(--text-muted); font-size: .8rem; }
+.job-filters input:not([type=checkbox]), .job-filters select {
+  width: 100%; min-width: 0; padding: 9px 10px; border-radius: 8px;
+  background: var(--bg-secondary); border: 1px solid var(--border-color);
+  color: var(--text-main); font: inherit;
+}
+.job-filters .jobs-only { display: flex; align-items: center; align-self: center; font-weight: 700; color: var(--text-main); }
+.job-details { border-left: 3px solid var(--accent-green); padding-left: 12px; overflow-wrap: anywhere; }
+.job-details small { color: var(--accent-green); font-weight: 700; }
+.job-details dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin-top: 8px; font-size: .85rem; }
+.job-details dt { color: var(--text-muted); }
+.filter-actions { display: flex; flex-wrap: wrap; gap: 8px; flex-basis: 100%; }
+.job-filters input[type=date] { color-scheme: dark; }
+.post-date { color: var(--text-muted); }
+.reel-footer { flex-wrap: wrap; gap: 8px; }
+#reelPreview {
+  margin: auto; width: min(460px, 94vw); padding: 0;
+  max-height: 94dvh; border: 1px solid var(--border-color); border-radius: var(--card-radius);
+  background: var(--bg-secondary); color: var(--text-main);
+}
+#reelPreview::backdrop { background: rgba(0, 0, 0, .75); }
+#previewFrame { display: block; width: 100%; height: min(68dvh, 680px); border: 0; background: white; }
+.applications-panel { background: var(--bg-secondary); border: 1px solid var(--border-color); border-radius: 12px; margin-bottom: 18px; padding: 16px; }
+.applications-panel summary { cursor: pointer; font-weight: 650; }
+#dueCount { color: var(--text-muted); font-weight: 400; margin-left: 10px; }
+.application-body, #applicationList > details { display: grid; gap: 12px; padding-top: 12px; }
+.application-body p, #dailyDigest { font-size: .85rem; color: var(--text-muted); }
+#dailyDigest { white-space: pre-wrap; padding: 10px 0; }
+#applicationList > details { display: block; border-top: 1px solid var(--border-color); padding-bottom: 12px; }
+#applicationList > details > * + * { margin-top: 10px; }
+#browserPrompt { justify-self: start; }

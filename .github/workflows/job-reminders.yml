@@ -1,0 +1,77 @@
+name: InstaClip reminders
+
+on:
+  schedule:
+    - cron: "30 17 * * *" # 23:00 IST
+    - cron: "30 3 * * *"  # 09:00 IST
+    - cron: "57 3 * * *"  # Retry failed morning deliveries
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Operation
+        required: true
+        type: choice
+        options:
+          - nightly
+          - morning
+          - initialize-schema
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: instaclip-${{ inputs.task || (github.event.schedule == '30 17 * * *' && 'nightly' || 'morning') }}
+      cancel-in-progress: false
+    env:
+      TASK: ${{ inputs.task || (github.event.schedule == '30 17 * * *' && 'nightly' || 'morning') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            backend
+            prisma
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Generate database client
+        run: python -m prisma generate
+        env:
+          DATABASE_URL: postgresql://generate:generate@localhost:5432/generate
+      - name: Initialize shared database schema
+        if: env.TASK == 'initialize-schema'
+        run: python -m prisma db push --skip-generate
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      - name: Install inbox browser and media tools
+        if: env.TASK == 'nightly'
+        run: |
+          python -m playwright install --with-deps chromium
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Run reminders
+        if: env.TASK != 'initialize-schema'
+        run: |
+          if [ -n "$SHEETS_CREDENTIALS" ]; then
+            umask 077
+            export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sheets.json"
+            printf '%s' "$SHEETS_CREDENTIALS" > "$GOOGLE_APPLICATION_CREDENTIALS"
+          fi
+          python backend/run_jobs.py "$TASK"
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SHEETS_CREDENTIALS: ${{ secrets.SHEETS_CREDENTIALS }}
+          JOB_SHEETS: ${{ vars.JOB_SHEETS || '{}' }}

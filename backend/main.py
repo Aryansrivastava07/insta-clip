@@ -1,6 +1,7 @@
 import os
 import json
 from pathlib import Path
+from datetime import date
 from typing import Optional, List
 from fastapi import FastAPI, Depends, HTTPException, Query, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
@@ -15,6 +16,8 @@ from database import (
     db_update_user_settings,
     db_save_reel,
     db_get_existing_reel_ids,
+    db_get_user_reels,
+    db_save_post_date,
     db_delete_reel,
     db_get_user_tags
 )
@@ -26,14 +29,35 @@ from ig_sync import fetch_inbox_reels, extract_shortcode_from_url
 from processor import (
     extract_reel_metadata_and_video,
     analyze_reel_with_gemini,
-    generate_embedding
+    generate_embedding, post_date
 )
 from search import search_reels
+from jobs import clean_job
+from applications import router as applications_router, start_worker
 
 # Initialize database schema / connect to Prisma
 init_db()
 
 app = FastAPI(title="InstaClip - AI Reel Knowledge Base", version="1.0.0")
+
+app.include_router(applications_router)
+
+
+@app.on_event("startup")
+def start_job_reminders():
+    app.state.job_worker = None if os.getenv("JOB_SCHEDULER") == "external" else start_worker(sync_inbox)
+
+
+@app.on_event("shutdown")
+def stop_job_reminders():
+    if app.state.job_worker is not None:
+        app.state.job_worker.set()
+
+
+@app.get("/healthz", include_in_schema=False)
+def healthz():
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -98,7 +122,7 @@ def update_settings(req: UserSettingsReq, user: dict = Depends(get_current_user)
 class ManualIndexReq(BaseModel):
     reel_url: str
 
-def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[str], session_id: Optional[str]) -> bool:
+def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[str], session_id: Optional[str], retry_transcript: bool = False) -> bool:
     """Helper to analyze media and insert reel into the database."""
     reel_id = reel_info["reel_id"]
     reel_url = reel_info["reel_url"]
@@ -132,6 +156,9 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
             "tags": ["reel", "instagram", creator.lower()]
         }
 
+    if retry_transcript and ai_data["transcript"].startswith("Transcript unavailable ("):
+        raise HTTPException(status_code=502, detail=ai_data["transcript"])
+
     # Step 3: Embeddings
     full_text = f"{creator} {caption} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
     emb = generate_embedding(full_text, gemini_key)
@@ -148,7 +175,9 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
         on_screen_text=ai_data["on_screen_text"],
         tags=json.dumps(ai_data["tags"]),
         thumbnail_url=thumbnail,
-        embedding=json.dumps(emb)
+        embedding=json.dumps(emb),
+        posted_on=meta.get("posted_on") or post_date(reel_info.get("taken_at")),
+        job_data=json.dumps(clean_job(ai_data["job"])) if "job" in ai_data else None
     )
 
 @app.post("/api/reels/sync")
@@ -161,7 +190,7 @@ def sync_inbox(user: dict = Depends(get_current_user)):
         )
 
     try:
-        reels_in_inbox = fetch_inbox_reels(session_id)
+        inbox = fetch_inbox_reels(session_id)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -169,8 +198,11 @@ def sync_inbox(user: dict = Depends(get_current_user)):
     new_indexed = 0
     skipped = 0
 
-    for item in reels_in_inbox:
+    for item in inbox.reels:
         if item["reel_id"] in existing_ids:
+            posted = post_date(item.get("taken_at"))
+            if posted:
+                db_save_post_date(user["id"], item["reel_id"], posted)
             skipped += 1
             continue
         success = process_and_save_reel(
@@ -184,7 +216,8 @@ def sync_inbox(user: dict = Depends(get_current_user)):
 
     return {
         "status": "success",
-        "total_found_in_inbox": len(reels_in_inbox),
+        "total_found_in_inbox": len(inbox.reels),
+        "unavailable_chats": inbox.unavailable_chats,
         "new_indexed": new_indexed,
         "already_indexed": skipped
     }
@@ -215,19 +248,57 @@ def index_manual(req: ManualIndexReq, user: dict = Depends(get_current_user)):
 
     return {"status": "success", "message": f"Reel {shortcode} indexed successfully."}
 
+@app.post("/api/reels/{reel_id}/retry-transcript")
+def retry_transcript(reel_id: str, user: dict = Depends(get_current_user)):
+    reel = next((r for r in db_get_user_reels(user["id"]) if r["reel_id"] == reel_id), None)
+    if reel is None:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    if not (user.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY")):
+        raise HTTPException(status_code=400, detail="Add your Gemini API key in Settings to retry.")
+    if not process_and_save_reel(user["id"], reel, user.get("gemini_api_key"), user.get("ig_session_id"),
+                                 retry_transcript=True):
+        raise HTTPException(status_code=500, detail="Could not save the transcript.")
+    return {"status": "success"}
+
+
+@app.post("/api/reels/refresh-dates")
+def refresh_dates(user: dict = Depends(get_current_user)):
+    missing = [r for r in db_get_user_reels(user["id"]) if not r.get("posted_on")]
+    updated = 0
+    for reel in missing:
+        meta = extract_reel_metadata_and_video(reel["reel_url"], session_id=user.get("ig_session_id"), download=False)
+        if meta.get("posted_on"):
+            db_save_post_date(user["id"], reel["reel_id"], meta["posted_on"])
+            updated += 1
+    return {"updated": updated, "unavailable": len(missing) - updated}
+
+
 @app.get("/api/reels")
 def list_reels(
     q: str = Query("", description="Natural language search query"),
     tag: Optional[str] = Query(None, description="Filter by tag"),
     limit: int = Query(20, ge=1, le=100),
+    jobs_only: bool = False,
+    company: str = "",
+    role: str = "",
+    location: str = "",
+    work_mode: str = "",
+    posted_from: Optional[date] = None,
+    posted_to: Optional[date] = None,
     user: dict = Depends(get_current_user)
 ):
+    if posted_from and posted_to and posted_from > posted_to:
+        raise HTTPException(status_code=422, detail="Start date must be on or before end date.")
     results = search_reels(
         user_id=user["id"],
         query=q,
         tag_filter=tag,
         gemini_api_key=user.get("gemini_api_key"),
-        limit=limit
+        limit=limit,
+        jobs_only=jobs_only,
+        posted_from=posted_from.isoformat() if posted_from else None,
+        posted_to=posted_to.isoformat() if posted_to else None,
+        job_filters={"company": company, "role": role, "location": location, "work_mode": work_mode}
     )
     return {"results": results, "total": len(results)}
 

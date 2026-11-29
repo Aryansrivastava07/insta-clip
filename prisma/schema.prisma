@@ -17,6 +17,7 @@ model User {
   gemini_api_key  String?
   created_at      DateTime  @default(now())
   reels           Reel[]
+  job_workspace   JobWorkspace?
 
   @@map("users")
 }
@@ -28,6 +29,8 @@ model Reel {
   reel_url         String
   creator_username String?
   caption          String?
+  job_data         String?
+  posted_on        String?
   summary          String?
   transcript       String?
   on_screen_text   String?
@@ -40,4 +43,13 @@ model Reel {
 
   @@unique([user_id, reel_id])
   @@map("reels")
+}
+
+model JobWorkspace {
+  user_id  Int    @id
+  revision Int    @default(0)
+  content  String @default("{}")
+  user     User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@map("job_workspaces")
 }

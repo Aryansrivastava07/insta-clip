@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: instaclip
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JOB_SCHEDULER
+        value: external
+      - key: EXTERNAL_EMAIL_ENABLED
+        value: "true"

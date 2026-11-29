@@ -13,12 +13,13 @@ WORKDIR /app
 # Copy dependency specifications
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m playwright install --with-deps chromium
 
 # Copy application source
 COPY . .
 
 # Generate Prisma Client
-RUN prisma generate
+RUN DATABASE_URL=postgresql://generate:generate@localhost:5432/generate prisma generate
 
 # Expose port
 EXPOSE 8000

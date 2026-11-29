@@ -3,6 +3,7 @@ let authToken = localStorage.getItem("instaclip_token");
 let currentUser = null;
 let activeTag = null;
 let searchTimeout = null;
+let reelRequest = 0;
 let currentAuthMode = "login";
 
 // --- INITIALIZATION ---
@@ -94,6 +95,7 @@ async function verifySession() {
     currentUser = await res.json();
     hideAuthOverlay();
     updateUserStatusUI();
+    loadApplications();
     loadTags();
     loadReels();
   } catch (err) {
@@ -103,6 +105,7 @@ async function verifySession() {
 
 function logout() {
   localStorage.removeItem("instaclip_token");
+  resetApplications();
   authToken = null;
   currentUser = null;
   showAuthOverlay();
@@ -123,27 +126,37 @@ function updateUserStatusUI() {
 
 // --- DATA FETCHING & RENDERING ---
 
-async function loadReels(query = "") {
+async function loadReels(query = document.getElementById("searchInput").value.trim()) {
+  if (!document.getElementById("jobFilters").reportValidity()) return;
+  const request = ++reelRequest;
   const grid = document.getElementById("reelsGrid");
   const emptyState = document.getElementById("emptyState");
   const reelsCount = document.getElementById("reelsCount");
 
-  let url = `/api/reels?q=${encodeURIComponent(query)}`;
-  if (activeTag) {
-    url += `&tag=${encodeURIComponent(activeTag)}`;
+  const params = new URLSearchParams({q: query});
+  if (activeTag) params.set("tag", activeTag);
+  if (document.getElementById("jobsOnly").checked) params.set("jobs_only", "true");
+  for (const [key, value] of new FormData(document.getElementById("jobFilters"))) {
+    if (value.trim()) params.set(key, value.trim());
   }
 
   try {
-    const res = await fetch(url, {
+    const res = await fetch(`/api/reels?${params}`, {
       headers: { "Authorization": `Bearer ${authToken}` }
     });
     const data = await res.json();
+    if (request !== reelRequest) return;
+    if (!res.ok) throw new Error(data.detail || "Request failed");
     const reels = data.results || [];
 
     reelsCount.textContent = data.total || reels.length;
 
     if (reels.length === 0) {
       grid.innerHTML = "";
+      const company = params.get("company");
+      let hint = company ? `No saved job reels match “${company}” with these filters.` : "Try clearing your filters or syncing your inbox.";
+      if (params.has("posted_from") || params.has("posted_to")) hint += " Only reels with known post dates appear in a date range.";
+      document.getElementById("emptyHint").textContent = hint;
       emptyState.classList.remove("hidden");
       return;
     }
@@ -151,14 +164,93 @@ async function loadReels(query = "") {
     emptyState.classList.add("hidden");
     grid.innerHTML = reels.map(renderReelCard).join("");
   } catch (err) {
+    if (request !== reelRequest) return;
+    grid.replaceChildren();
+    reelsCount.textContent = "0";
+    emptyState.classList.remove("hidden");
+    document.getElementById("emptyHint").textContent = "The reels could not be loaded. Apply your filters again to retry.";
     showToast("Error loading reels: " + err.message);
   }
 }
 
+function resetFilters() {
+  clearTimeout(searchTimeout);
+  document.getElementById("jobFilters").reset();
+  validateDateRange();
+  document.getElementById("searchInput").value = "";
+  document.getElementById("clearSearchBtn").classList.add("hidden");
+  clearTagFilter();
+}
+
+function validateDateRange() {
+  const fields = document.getElementById("jobFilters").elements;
+  fields.posted_to.min = fields.posted_from.value;
+}
+
+async function refreshDates(button) {
+  button.disabled = true;
+  button.textContent = "Fetching post dates…";
+  try {
+    const res = await fetch("/api/reels/refresh-dates", {method: "POST", headers: {Authorization: `Bearer ${authToken}`}});
+    if (!res.ok) throw new Error("Could not fetch post dates. Please try again.");
+    const data = await res.json();
+    showToast(`${data.updated} post dates added. ${data.unavailable} unavailable.`);
+    await loadReels();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Fetch missing post dates";
+  }
+}
+
+function openReelPreview(code) {
+  if (!/^[A-Za-z0-9_-]+$/.test(code)) return;
+  const url = `https://www.instagram.com/reel/${code}/`;
+  document.getElementById("previewFrame").src = url + "embed/";
+  document.getElementById("previewLink").href = url;
+  document.getElementById("reelPreview").showModal();
+}
+
+function renderJob(job) {
+  if (!job) return "";
+  const details = [["Location", job.location], ["Work mode", job.work_mode],
+    ["Deadline", job.deadline], ["How to apply", job.how_to_apply]]
+    .filter(([, value]) => value)
+    .map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join("");
+  return `<section class="job-details"><small>Job opportunity</small>
+    ${job.role ? `<h3>${escapeHtml(job.role)}</h3>` : ""}
+    ${job.company ? `<strong>${escapeHtml(job.company)}</strong>` : ""}
+    ${details ? `<dl>${details}</dl>` : ""}</section>`;
+}
+
+async function retryTranscript(button) {
+  button.disabled = true;
+  button.textContent = "Retrying…";
+  try {
+    const res = await fetch(`/api/reels/${encodeURIComponent(button.dataset.code)}/retry-transcript`, {
+      method: "POST", headers: {Authorization: `Bearer ${authToken}`}
+    });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.detail || "Could not retry transcription.");
+    await loadReels();
+    loadTags();
+    showToast("Reel analysis updated.");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Retry transcript";
+  }
+}
+
 function renderReelCard(reel) {
+  const canRetry = /^(Transcript unavailable \(|Connect your Gemini API key)/.test(reel.transcript || "");
+  const transcript = (reel.transcript || "").startsWith("Transcript unavailable (AI processing error")
+    ? "Gemini could not process this reel." : reel.transcript;
   const scorePercent = reel.score && reel.score > 0 ? Math.round(reel.score * 100) : null;
   const tagsHtml = (reel.tags || [])
-    .map(t => `<span class="card-tag" onclick="selectTag('${escapeHtml(t)}')">#${escapeHtml(t)}</span>`)
+    .map(t => `<span class="card-tag" data-tag="${escapeHtml(t)}" onclick="selectTag(this.dataset.tag)">#${escapeHtml(t)}</span>`)
     .join("");
 
   return `
@@ -171,6 +263,8 @@ function renderReelCard(reel) {
         ${scorePercent ? `<span class="match-score-badge">${scorePercent}% Match</span>` : ''}
       </div>
 
+      <small class="post-date">${reel.posted_on ? "Posted " + escapeHtml(reel.posted_on) : "Post date unavailable"}</small>
+      ${renderJob(reel.job)}
       <div class="reel-summary-box">
         <strong>💡 AI Summary</strong>
         ${escapeHtml(reel.summary || "No summary available")}
@@ -184,7 +278,8 @@ function renderReelCard(reel) {
           <span>▾</span>
         </button>
         <div id="transcript-${reel.reel_id}" class="details-content hidden">
-          ${escapeHtml(reel.transcript || "No dialogue detected or transcribed.")}
+          ${escapeHtml(transcript || "No dialogue detected or transcribed.")}
+          ${canRetry ? `<button class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)">Retry transcript</button>` : ""}
         </div>
       </div>
 
@@ -203,6 +298,7 @@ function renderReelCard(reel) {
       ${tagsHtml ? `<div class="reel-tags">${tagsHtml}</div>` : ''}
 
       <div class="reel-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">Watch reel</button>
         <a href="${escapeHtml(reel.reel_url)}" target="_blank" class="reel-link-btn">
           <span>Open on Instagram</span>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
@@ -237,7 +333,7 @@ async function loadTags() {
     }
 
     container.innerHTML = tags.map(t => `
-      <button class="tag-pill ${activeTag === t.tag ? 'active' : ''}" onclick="selectTag('${escapeHtml(t.tag)}')">
+      <button class="tag-pill ${activeTag === t.tag ? 'active' : ''}" data-tag="${escapeHtml(t.tag)}" onclick="selectTag(this.dataset.tag)">
         #${escapeHtml(t.tag)} (${t.count})
       </button>
     `).join("");
@@ -314,7 +410,11 @@ async function triggerSync() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Sync failed");
 
-    showToast(`Sync complete! ${data.new_indexed} new reels indexed (${data.already_indexed} already up to date).`);
+    const summary = `${data.new_indexed} new reels indexed (${data.already_indexed} already up to date).`;
+    loadApplications();
+    showToast(data.unavailable_chats
+      ? `${summary} Instagram could not load the full history for ${data.unavailable_chats} chat(s).`
+      : `Sync complete! ${summary}`);
     loadTags();
     loadReels(document.getElementById("searchInput").value.trim());
   } catch (err) {
@@ -351,6 +451,7 @@ async function submitManualReel() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Indexing failed");
 
+    loadApplications();
     msgBox.textContent = "Reel indexed successfully!";
     msgBox.className = "settings-msg success";
     msgBox.classList.remove("hidden");
@@ -385,6 +486,7 @@ async function deleteReel(reelId) {
     const card = document.getElementById(`card-${reelId}`);
     if (card) card.remove();
     showToast("Reel removed");
+    loadReels();
     loadTags();
   } catch (err) {
     showToast(err.message);

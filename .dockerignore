@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+data
+**/__pycache__
+.wrangler
+node_modules
+**/node_modules
+instaclip-free-deploy.zip

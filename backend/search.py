@@ -4,6 +4,7 @@ import re
 from typing import List, Dict, Any, Optional
 from database import db_get_user_reels, USE_PRISMA, get_sqlite_conn
 from processor import generate_embedding
+from jobs import job_for_reel
 
 def cosine_similarity(v1: List[float], v2: List[float]) -> float:
     if not v1 or not v2 or len(v1) != len(v2):
@@ -28,14 +29,33 @@ def search_reels(
     query: str,
     tag_filter: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
-    limit: int = 20
+    limit: int = 20,
+    jobs_only: bool = False,
+    job_filters: Optional[Dict[str, str]] = None,
+    posted_from: Optional[str] = None,
+    posted_to: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
     Hybrid search combining:
     1. Vector Cosine Similarity (Natural language / semantic meaning)
     2. Keyword relevance (BM25 for SQLite, term matching for Prisma)
     """
-    rows = db_get_user_reels(user_id, tag_filter)
+    filters = {k: v.strip().casefold() for k, v in (job_filters or {}).items() if v.strip()}
+    rows = []
+    for row in db_get_user_reels(user_id, tag_filter):
+        posted = row.get("posted_on")
+        if posted_from and (not posted or posted < posted_from):
+            continue
+        if posted_to and (not posted or posted > posted_to):
+            continue
+        job = job_for_reel(row)
+        if (jobs_only or filters) and job is None:
+            continue
+        if any(value not in job.get(key, "").casefold() for key, value in filters.items()):
+            continue
+        row.pop("job_data", None)
+        row["job"] = job
+        rows.append(row)
     if not rows:
         return []
 

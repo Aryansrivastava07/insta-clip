@@ -3,6 +3,7 @@ import json
 import re
 import math
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 import yt_dlp
@@ -12,7 +13,21 @@ from google.genai import types
 TEMP_DIR = Path(__file__).resolve().parent.parent / "data" / "temp_media"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = None) -> Dict[str, Any]:
+def post_date(timestamp=None, upload_date=None):
+    if timestamp:
+        try:
+            return datetime.fromtimestamp(int(timestamp), timezone.utc).date().isoformat()
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    if upload_date:
+        try:
+            return datetime.strptime(upload_date, "%Y%m%d").date().isoformat()
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = None, download: bool = True) -> Dict[str, Any]:
     """
     Attempts to download reel media and metadata via yt-dlp.
     Falls back gracefully if download is blocked or unavailable.
@@ -42,7 +57,10 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(reel_url, download=True)
+            info = ydl.extract_info(reel_url, download=download)
+            posted_on = post_date(info.get("timestamp"), info.get("upload_date"))
+            if not download:
+                return {"posted_on": posted_on}
             video_file = ydl.prepare_filename(info)
             # Ensure mp4 extension check
             if not os.path.exists(video_file):
@@ -52,6 +70,7 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
 
             return {
                 "success": True,
+                "posted_on": posted_on,
                 "video_path": video_file if video_file and os.path.exists(video_file) else None,
                 "title": info.get("title", ""),
                 "description": info.get("description", "") or info.get("caption", ""),
@@ -98,39 +117,36 @@ Return a valid JSON object strictly matching this schema:
   "summary": "2 to 3 concise, highly informative sentences explaining what this reel is about and its core takeaways or advice.",
   "transcript": "Accurate transcription of the spoken dialogue, voiceover, or lyrics in the video.",
   "on_screen_text": "Key bullet points, instructions, ingredients, code, stats, or text displayed on screen.",
-  "tags": ["topic1", "topic2", "topic3", "topic4"]
+  "tags": ["topic1", "topic2", "topic3", "topic4"],
+  "job": null
 }}
-Only return raw JSON, no markdown formatting or extra commentary.
+For a specific job or internship opening, replace job with an object containing any explicitly
+stated company, role, location, work_mode (Remote, Hybrid or On-site), deadline and how_to_apply.
+Keep application instructions and dates as stated. Omit unknown fields. Use null for other
+content, including general career advice. Only return raw JSON.
 """
 
+    model = os.environ.get("GEMINI_ANALYSIS_MODEL") or "gemini-3.8-flash"
     try:
-        # If we have a video file, upload to Gemini for true multimodal audio + visual inspection
+        video_ready = False
         if video_path and os.path.exists(video_path):
             try:
                 uploaded_file = client.files.upload(file=video_path)
-                # Wait briefly if state is processing
                 for _ in range(10):
-                    file_info = client.files.get(name=uploaded_file.name)
-                    if file_info.state == "ACTIVE":
+                    state = client.files.get(name=uploaded_file.name).state
+                    if state == "ACTIVE":
+                        video_ready = True
+                        break
+                    if state == "FAILED":
                         break
                     time.sleep(1)
-
-                response = client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=[uploaded_file, prompt]
-                )
             except Exception:
-                # Fallback to text prompt if video upload fails
-                response = client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=[prompt]
-                )
-        else:
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[prompt]
-            )
+                pass
 
+        contents = [uploaded_file, prompt] if video_ready else [
+            prompt + "\nOnly caption text is available. Leave transcript and on_screen_text empty."
+        ]
+        response = client.models.generate_content(model=model, contents=contents)
         text = response.text.strip()
         # Clean potential markdown fences ```json ... ```
         if text.startswith("```"):
@@ -140,17 +156,18 @@ Only return raw JSON, no markdown formatting or extra commentary.
         data = json.loads(text)
         return {
             "summary": data.get("summary", ""),
-            "transcript": data.get("transcript", ""),
-            "on_screen_text": data.get("on_screen_text", ""),
-            "tags": data.get("tags", [])
+            "transcript": data.get("transcript", "") if video_ready else "Transcript unavailable (video unavailable).",
+            "on_screen_text": data.get("on_screen_text", "") if video_ready else "",
+            "tags": data.get("tags", []),
+            **({"job": data["job"]} if "job" in data else {})
         }
 
-    except Exception as e:
+    except Exception:
         # Fallback heuristic if API call fails
         tags = [t.strip("#").lower() for t in re.findall(r"#\w+", caption)]
         return {
             "summary": caption[:200] if caption else f"Reel from @{creator}",
-            "transcript": "Transcript unavailable (AI processing error: " + str(e) + ")",
+            "transcript": "Transcript unavailable (AI processing error).",
             "on_screen_text": "On-screen text unavailable",
             "tags": tags[:5]
         }

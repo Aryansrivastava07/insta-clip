@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=application-queue-1">
 </head>
 <body class="dark-theme">
   <!-- AUTH MODAL / OVERLAY -->
@@ -82,13 +82,51 @@
 
     <!-- SEARCH & DISCOVERY BAR -->
     <main class="main-content">
+      <details id="applications" class="applications-panel">
+        <summary>Job applications <span id="dueCount"></span></summary>
+        <div class="application-body">
+          <form id="reminderForm" class="job-filters">
+            <label class="jobs-only"><input type="checkbox" name="enabled"> Enable daily reminders</label>
+            <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
+            <button class="btn btn-primary btn-sm">Save reminders</button>
+          </form>
+          <p id="scheduleHelp"></p>
+          <button type="button" class="btn btn-secondary btn-sm" id="browserPrompt">Enable browser reminders</button>
+          <p id="deliveryState" role="status"></p>
+          <details><summary>Morning digest</summary><pre id="dailyDigest"></pre></details>
+          <div class="filter-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Download pipeline</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="filedCsv">Download filed applications</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="publishSheet">Update Google Sheet</button>
+          </div>
+          <div id="applicationList"></div>
+          <details><summary>Set up Greenhouse autofill</summary>
+            <p>Download and unzip the extension. In Chrome or Edge extensions, enable Developer mode and choose Load unpacked. Select the unzipped folder. Download a draft from a job above, open the matching Greenhouse posting, and click the extension to fill it.</p>
+            <button type="button" class="btn btn-secondary btn-sm" id="extensionDownload">Download autofill extension</button>
+          </details>
+        </div>
+      </details>
       <section class="search-section">
         <div class="search-box">
           <svg class="search-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-          <input type="text" id="searchInput" placeholder="Search reels in plain english (e.g. 'tax deductions', 'leg workout', 'productivity app')..." oninput="debounceSearch()">
+          <input type="text" id="searchInput" aria-label="Search reels" placeholder="Search reels by keyword or topic" oninput="debounceSearch()">
           <button id="clearSearchBtn" class="clear-btn hidden" onclick="clearSearch()">✕</button>
         </div>
 
+        <form id="jobFilters" class="job-filters" onsubmit="event.preventDefault(); clearTimeout(searchTimeout); loadReels()" oninput="validateDateRange(); debounceSearch()">
+          <label class="jobs-only"><input id="jobsOnly" type="checkbox"> Job reels only</label>
+          <label>Company<input name="company" placeholder="Any company"></label>
+          <label>Role<input name="role" placeholder="Any role"></label>
+          <label>Location<input name="location" placeholder="Any location"></label>
+          <label>Work mode<select name="work_mode"><option value="">Any mode</option><option>Remote</option><option>Hybrid</option><option>On-site</option></select></label>
+          <label>Posted from<input type="date" name="posted_from"></label>
+          <label>Posted through<input type="date" name="posted_to"></label>
+          <div class="filter-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Apply filters</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="resetFilters()">Clear filters</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="refreshDates(this)">Fetch missing post dates</button>
+          </div>
+        </form>
         <!-- CATEGORY TAG PILLS -->
         <div class="tags-scroller" id="tagsContainer">
           <!-- Loaded dynamically -->
@@ -97,8 +135,8 @@
 
       <!-- RESULTS COUNT & ACTIVE FILTER BAR -->
       <section class="results-header">
-        <div class="results-count">
-          <span id="reelsCount">0</span> reels indexed
+        <div class="results-count" aria-live="polite">
+          <span id="reelsCount">0</span> reels shown
         </div>
         <div id="activeFilterBadge" class="filter-pill hidden">
           <span>Filter: <strong id="filterName"></strong></span>
@@ -115,11 +153,20 @@
       <div id="emptyState" class="empty-state hidden">
         <div class="empty-icon">🔍</div>
         <h3>No reels found</h3>
-        <p>Sync your dummy Instagram inbox or add a reel manually to start building your search index.</p>
-        <button class="btn btn-primary" onclick="openAddModal()">Add Your First Reel</button>
+        <p id="emptyHint">Try clearing your filters, syncing your inbox, or adding a reel.</p>
+        <button class="btn btn-primary" onclick="openAddModal()">Add Reel</button>
       </div>
     </main>
   </div>
+
+  <dialog id="reelPreview" aria-labelledby="previewTitle" onclose="document.getElementById('previewFrame').removeAttribute('src')" onclick="if(event.target === this) this.close()">
+    <div class="modal-header">
+      <h3 id="previewTitle">Reel preview</h3>
+      <button type="button" class="modal-close-btn" aria-label="Close preview" onclick="this.closest('dialog').close()">&#215;</button>
+    </div>
+    <iframe id="previewFrame" title="Instagram reel player" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>
+    <div class="modal-footer"><a class="reel-link-btn" id="previewLink" target="_blank" rel="noopener noreferrer">Open on Instagram</a></div>
+  </dialog>
 
   <!-- SETTINGS MODAL -->
   <div id="settingsModal" class="modal-overlay hidden" onclick="closeModalOnBackdrop(event, 'settingsModal')">
@@ -184,6 +231,7 @@
   <!-- TOAST NOTIFICATION CONTAINER -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=application-queue-1"></script>
+  <script src="/static/applications.js?v=1"></script>
 </body>
 </html>

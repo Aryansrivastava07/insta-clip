@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "InstaClip application autofill",
+  "version": "1.0.0",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_title": "Fill this job application"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
