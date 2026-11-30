@@ -220,11 +220,12 @@ def index_shared_content(
     shortcode = extract_shortcode_from_url(resolved_url) or extract_shortcode_from_url(raw_text)
 
     if shortcode:
+        clean_note = re.sub(r"https?://(?:www\.)?instagram\.com/\S+", "", raw_text, flags=re.I).strip()
         reel_info = {
             "reel_id": shortcode,
             "reel_url": f"https://www.instagram.com/reel/{shortcode}/",
             "creator_username": None,
-            "caption": "\n".join(filter(None, [raw_title, raw_text])).strip(),
+            "caption": "\n".join(filter(None, [raw_title, clean_note])).strip(),
             "thumbnail_url": None,
         }
         success = process_and_save_reel(
@@ -333,11 +334,14 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
     reel_url = reel_info["reel_url"]
     creator = reel_info.get("creator_username") or "unknown"
     caption = reel_info.get("caption") or ""
+    if re.fullmatch(r"https?://(?:www\.)?instagram\.com/\S+", caption.strip(), re.I):
+        caption = ""
     thumbnail = reel_info.get("thumbnail_url")
 
-    # Step 1: Download media & metadata via yt-dlp (+ embed fallback)
+    # Step 1: Download media & metadata via yt-dlp (+ embed/oEmbed fallback)
     cached = cached_video(reel_id)
-    meta = {} if cached and retry_transcript else extract_reel_metadata_and_video(reel_url, session_id=session_id)
+    need_meta = not cached or not retry_transcript or creator in ("unknown", "") or not caption
+    meta = extract_reel_metadata_and_video(reel_url, session_id=session_id) if need_meta else {}
     fresh_video = meta.get("video_path")
     video = fresh_video or cached
     if meta.get("description"):
@@ -396,7 +400,11 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
                 ai_data["transcript"] = "No spoken dialogue detected."
             if not usable_text(ai_data["on_screen_text"]):
                 ai_data["on_screen_text"] = "No readable on-screen text detected."
-        if retry_transcript and not any(usable_text(ai_data[k]) for k in ("transcript", "on_screen_text")):
+        metadata_recovered = bool(
+            (meta.get("description") and meta["description"] != (reel_info.get("caption") or ""))
+            or (meta.get("uploader") and meta["uploader"] != (reel_info.get("creator_username") or ""))
+        )
+        if retry_transcript and not any(usable_text(ai_data[k]) for k in ("transcript", "on_screen_text")) and not metadata_recovered:
             raise HTTPException(422, "Could not read the saved video. Attach the original MP4 to extract speech and screen text." if not video else
                                 "Speech and screen extraction failed. Check the server media tools or attach another copy.")
         for field in ("transcript", "on_screen_text"):
@@ -410,10 +418,10 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
             ai_data["on_screen_text"] += "\n\nRelated web context:\n" + notes
 
     if retry_transcript:
-        if (gemini_key or os.environ.get("GEMINI_API_KEY")) and not ai_fallback:
+        if ((gemini_key or os.environ.get("GEMINI_API_KEY")) and not ai_fallback) or metadata_recovered:
             full_text = f"{creator} {caption} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
             emb = generate_embedding(json.dumps(ai_data.get("job") or {}, ensure_ascii=False) + " " + full_text, gemini_key)
-            return db_save_reel(
+            saved = db_save_reel(
                 user_id=user_id,
                 reel_id=reel_id,
                 reel_url=reel_url,
@@ -428,6 +436,12 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
                 posted_on=meta.get("posted_on") or post_date(reel_info.get("taken_at")),
                 job_data=json.dumps(clean_job(ai_data["job"])) if "job" in ai_data else None,
             )
+            if saved:
+                try:
+                    prepare(user_id)
+                except Exception:
+                    pass
+            return saved
         return db_update_media_text(user_id, reel_id, {k: ai_data[k] for k in ("transcript", "on_screen_text")
                                                      if usable_text(ai_data[k])})
 
@@ -557,15 +571,69 @@ async def recover_from_mp4(reel_id: str, request: Request, user: dict = Depends(
         with path.open("rb") as src:
             if src.read(12)[4:8] != b"ftyp":
                 raise HTTPException(422, "Choose an MP4 video.")
-        # Uploaded media stays local and is deleted when this request finishes.
-        fields = await run_in_threadpool(extract_missing, path)
+        # Uploaded media is cached for in-platform playback and processed immediately.
+        cache_stream_video(reel_id, str(path))
+        gemini_key = user.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY")
+        fields = {}
+        if gemini_key:
+            def run_ai():
+                ai_data = analyze_reel_with_gemini(
+                    gemini_api_key=gemini_key,
+                    reel_url=reel["reel_url"],
+                    caption=reel.get("caption") or "",
+                    creator=reel.get("creator_username") or "unknown",
+                    video_path=str(path),
+                )
+                notes = ai_data.pop("web_notes", "") or ""
+                video_analyzed = bool(ai_data.pop("video_analyzed", False))
+                ai_fallback = bool(ai_data.pop("_fallback", False))
+                if video_analyzed and not ai_fallback:
+                    if not usable_text(ai_data["transcript"]):
+                        ai_data["transcript"] = "No spoken dialogue detected."
+                    if not usable_text(ai_data["on_screen_text"]):
+                        ai_data["on_screen_text"] = "No readable on-screen text detected."
+                speech_missing = not usable_text(ai_data["transcript"])
+                screen_missing = not usable_text(ai_data["on_screen_text"])
+                if speech_missing or screen_missing:
+                    ai_data.update(extract_missing(path, speech=speech_missing, screen=screen_missing))
+                if notes and notes not in ai_data.get("on_screen_text", ""):
+                    ai_data["on_screen_text"] = (ai_data.get("on_screen_text", "") + "\n\nRelated web context:\n" + notes).strip()
+                if not ai_fallback:
+                    full_text = f"{reel.get('creator_username', '')} {reel.get('caption', '')} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
+                    emb = generate_embedding(json.dumps(ai_data.get("job") or {}, ensure_ascii=False) + " " + full_text, user.get("gemini_api_key"))
+                    db_save_reel(
+                        user_id=user["id"],
+                        reel_id=reel_id,
+                        reel_url=reel["reel_url"],
+                        creator_username=reel.get("creator_username") or "unknown",
+                        caption=reel.get("caption") or "",
+                        summary=ai_data["summary"],
+                        transcript=ai_data["transcript"],
+                        on_screen_text=ai_data["on_screen_text"],
+                        tags=json.dumps(ai_data["tags"]),
+                        thumbnail_url=reel.get("thumbnail_url"),
+                        embedding=json.dumps(emb),
+                        posted_on=reel.get("posted_on"),
+                        job_data=json.dumps(clean_job(ai_data["job"])) if "job" in ai_data else None,
+                    )
+                    return {k: ai_data[k] for k in ("transcript", "on_screen_text") if usable_text(ai_data.get(k))}
+                fallback_fields = {k: ai_data[k] for k in ("transcript", "on_screen_text") if usable_text(ai_data.get(k))}
+                for field in list(fallback_fields):
+                    if usable_text(reel.get(field)) and fallback_fields[field].startswith(("No audio track", "No audible", "No readable", "No speech detected")):
+                        del fallback_fields[field]
+                if fallback_fields:
+                    db_update_media_text(user["id"], reel_id, fallback_fields)
+                return fallback_fields
+            fields = await run_in_threadpool(run_ai)
+        else:
+            fields = await run_in_threadpool(extract_missing, path)
+            for field in list(fields):
+                if usable_text(reel.get(field)) and fields[field].startswith(("No audio track", "No audible", "No readable", "No speech detected")):
+                    del fields[field]
+            if fields and not await run_in_threadpool(db_update_media_text, user["id"], reel_id, fields):
+                raise HTTPException(404, "Reel no longer available.")
         if not fields:
             raise HTTPException(422, "Could not extract speech or text from this MP4.")
-        for field in list(fields):
-            if usable_text(reel.get(field)) and fields[field].startswith(("No audio track", "No audible", "No readable", "No speech detected")):
-                del fields[field]
-        if fields and not await run_in_threadpool(db_update_media_text, user["id"], reel_id, fields):
-            raise HTTPException(404, "Reel no longer available.")
         try:
             await run_in_threadpool(prepare, user["id"])
         except Exception:

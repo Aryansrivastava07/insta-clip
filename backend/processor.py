@@ -155,15 +155,42 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
     except Exception as e:
         result["error"] = str(e)
 
-    if download and (not result["description"] or not result["uploader"]):
+    if download and (not result["video_path"] or not result["description"] or not result["uploader"] or not result["thumbnail"]):
         embed_ctx = fetch_instagram_embed_context(reel_url)
         if embed_ctx:
             if not result["description"] and embed_ctx.get("caption"):
                 result["description"] = embed_ctx["caption"]
             if not result["uploader"] and embed_ctx.get("creator"):
                 result["uploader"] = embed_ctx["creator"]
+            if not result["thumbnail"] and embed_ctx.get("thumbnail"):
+                result["thumbnail"] = embed_ctx["thumbnail"]
             if embed_ctx.get("links"):
                 result["links"] = embed_ctx["links"]
+            if not result["video_path"] and embed_ctx.get("video_url"):
+                try:
+                    import requests as _req
+                    from enricher import USER_AGENT, is_safe_public_url
+                    vurl = str(embed_ctx["video_url"])
+                    if is_safe_public_url(vurl):
+                        vr = _req.get(vurl, headers={"User-Agent": USER_AGENT}, timeout=20, stream=True)
+                        if vr.ok:
+                            target = TEMP_DIR / f"reel_{timestamp}.mp4"
+                            size = 0
+                            with target.open("wb") as out:
+                                for chunk in vr.iter_content(chunk_size=65536):
+                                    if not chunk:
+                                        continue
+                                    size += len(chunk)
+                                    if size > 64 * 1024 * 1024:
+                                        break
+                                    out.write(chunk)
+                            if target.exists() and target.stat().st_size > 1024 and size <= 64 * 1024 * 1024:
+                                result["video_path"] = str(target)
+                                result["success"] = True
+                            elif target.exists():
+                                target.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     return result
 

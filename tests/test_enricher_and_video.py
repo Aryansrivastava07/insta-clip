@@ -168,3 +168,20 @@ class EnricherAndVideoTests(unittest.TestCase):
         saved2 = next(r for r in database.db_get_user_reels(self.uid) if r["reel_id"] == "Retry123")
         self.assertEqual(saved2["transcript"], "Spoken audio text")
         self.assertEqual(saved2["on_screen_text"], "Slide title: Backend Intern")
+
+    def test_fetch_instagram_embed_context_extracts_video_url_and_oembed(self):
+        embed_resp = MagicMock(
+            ok=True,
+            text='<div class="Caption">nn__nitish BMW hiring</div>'
+                 '<a href="https://instagram.com/nn__nitish/?utm_source=ig_embed"></a>'
+                 '\\"video_url\\":\\"https:\\\\\\/\\\\\\/cdn.example.com\\\\\\/clip.mp4?a=1\\u0026b=2\\"',
+        )
+        oembed_resp = MagicMock(
+            ok=True,
+            json=lambda: {"title": "BMW MASS HIRING ALERT", "author_name": "nn__nitish", "thumbnail_url": "https://cdn.example.com/t.jpg"},
+        )
+        with patch.object(enricher.requests, "get", side_effect=[embed_resp, oembed_resp]):
+            ctx = enricher.fetch_instagram_embed_context("https://www.instagram.com/reel/Df935_ehwH6/")
+        self.assertEqual(ctx["creator"], "nn__nitish")
+        self.assertEqual(ctx["video_url"], "https://cdn.example.com/clip.mp4?a=1&b=2")
+        self.assertEqual(ctx["thumbnail"], "https://cdn.example.com/t.jpg")

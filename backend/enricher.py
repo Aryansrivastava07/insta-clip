@@ -145,37 +145,100 @@ def extract_urls(*texts: str, include_instagram: bool = False) -> List[str]:
     return deduped
 
 
-def fetch_instagram_embed_context(reel_url: str) -> Dict[str, str]:
-    """Fetch public embed HTML as a fallback to capture caption, handle, and links."""
+def _unescape_ig_url(raw: str) -> str:
+    val = raw or ""
+    for _ in range(3):
+        if "\\/" in val or "\\u" in val or "\\\\" in val:
+            val = val.replace("\\\\", "\\").replace("\\/", "/").replace("\\u0026", "&").replace("\\u0025", "%")
+    return val
+
+
+def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
+    """Fetch public embed HTML, oEmbed JSON, and og:description to capture video_url, caption, handle, thumbnail, and links."""
     match = re.search(r"instagram\.com/(?:reel|reels|p)/([A-Za-z0-9_-]+)", reel_url, re.I)
     if not match:
         return {}
     code = match.group(1)
-    embed_url = f"https://www.instagram.com/reel/{code}/embed/captioned/"
+    canonical = f"https://www.instagram.com/reel/{code}/"
+    embed_url = f"{canonical}embed/captioned/"
+    caption = ""
+    handle = ""
+    video_url = ""
+    thumbnail = ""
+    posted_on = ""
+    links: List[str] = []
+
     try:
         res = requests.get(embed_url, headers={"User-Agent": USER_AGENT}, timeout=8)
-        if not res.ok or not isinstance(res.text, str):
-            return {}
-        parser = _TextExtractor(embed_url)
-        parser.feed(res.text)
-        raw_text = " ".join(parser.text_parts)
-        caption = ""
-        m = re.search(r'<div class="Caption"[^>]*>(.*?)</div>', res.text, re.S | re.I)
-        if m:
-            caption = re.sub(r"<[^>]+>", " ", m.group(1))
-            caption = " ".join(unescape(caption).split())
-        handle = ""
-        h = re.search(r"instagram\.com/([A-Za-z0-9_.]+)/\?utm_source=ig_embed", res.text)
-        if h:
-            handle = h.group(1)
-        links = extract_urls(caption, raw_text, *parser.links)
-        return {
-            "caption": caption,
-            "creator": handle,
-            "links": links,
-        }
+        if res.ok and isinstance(res.text, str):
+            parser = _TextExtractor(embed_url)
+            parser.feed(res.text)
+            raw_text = " ".join(parser.text_parts)
+            m = re.search(r'<div class="Caption"[^>]*>(.*?)</div>', res.text, re.S | re.I)
+            if m:
+                caption = re.sub(r"<[^>]+>", " ", m.group(1))
+                caption = " ".join(unescape(caption).split())
+                caption = re.sub(r"\s*View all [\d,]+ comments?\s*$", "", caption, flags=re.I).strip()
+            h = re.search(r"instagram\.com/([A-Za-z0-9_.]+)/\?utm_source=ig_embed", res.text)
+            if h:
+                handle = h.group(1)
+            if handle and caption.startswith(handle + " "):
+                caption = caption[len(handle):].strip()
+            vm = re.search(r'\\"video_url\\":\\"([^"]+?)\\"', res.text) or re.search(r'"video_url":"([^"]+)"', res.text)
+            if vm:
+                candidate = _unescape_ig_url(vm.group(1))
+                if candidate.startswith("https://"):
+                    video_url = candidate
+            links = extract_urls(caption, raw_text, *parser.links)
     except requests.RequestException:
-        return {}
+        pass
+
+    if not caption or not handle or not thumbnail:
+        try:
+            ores = requests.get(
+                "https://www.instagram.com/api/v1/oembed/",
+                params={"url": canonical},
+                headers={"User-Agent": USER_AGENT},
+                timeout=6,
+            )
+            if ores.ok:
+                odata = ores.json()
+                if not caption and isinstance(odata.get("title"), str):
+                    caption = odata["title"].strip()
+                if not handle and isinstance(odata.get("author_name"), str):
+                    handle = odata["author_name"].strip().lstrip("@")
+                if not thumbnail and isinstance(odata.get("thumbnail_url"), str):
+                    thumbnail = odata["thumbnail_url"].strip()
+        except (requests.RequestException, ValueError):
+            pass
+
+    if not caption or not handle:
+        try:
+            mres = requests.get(canonical, headers={"User-Agent": USER_AGENT}, timeout=6)
+            if mres.ok and isinstance(mres.text, str):
+                og = re.search(r'<meta[^>]+(?:property|name)=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', mres.text, re.I)
+                if og:
+                    desc = unescape(og.group(1)).strip()
+                    dm = re.match(r"^(?:[\d,]+\s+likes?,\s+[\d,]+\s+comments?\s+-\s+)?([A-Za-z0-9_.]+)\s+on\s+([A-Za-z]+\s+\d+,\s+\d{4}):\s*\"?(.*?)\"?\.?\s*$", desc, re.S)
+                    if dm:
+                        if not handle:
+                            handle = dm.group(1)
+                        if not caption:
+                            caption = dm.group(3).strip().rstrip('"')
+        except requests.RequestException:
+            pass
+
+    if caption and not links:
+        links = extract_urls(caption)
+
+    return {
+        "caption": caption,
+        "creator": handle,
+        "video_url": video_url,
+        "thumbnail": thumbnail,
+        "posted_on": posted_on,
+        "links": links,
+    }
 
 
 def crawl_url(url: str, max_chars: int = 2500) -> Dict[str, object]:
