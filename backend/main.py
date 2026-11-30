@@ -25,7 +25,8 @@ from auth import (
     hash_password, verify_password, create_access_token,
     get_current_user, UserRegisterReq, UserLoginReq, UserSettingsReq
 )
-from ig_sync import fetch_inbox_reels, extract_shortcode_from_url
+from ig_sync import fetch_inbox_reels, extract_shortcode_from_url, InstagramAccessRestricted
+from application_store import read as read_workspace, modify as modify_workspace
 from processor import (
     extract_reel_metadata_and_video,
     analyze_reel_with_gemini,
@@ -33,13 +34,16 @@ from processor import (
 )
 from search import search_reels
 from jobs import clean_job
-from applications import router as applications_router, start_worker
+from applications import router as applications_router, start_worker, record_sync
 
 # Initialize database schema / connect to Prisma
 init_db()
 
 app = FastAPI(title="InstaClip - AI Reel Knowledge Base", version="1.0.0")
 
+from collector import router as collector_router
+
+app.include_router(collector_router)
 app.include_router(applications_router)
 
 
@@ -103,6 +107,7 @@ def get_me(user: dict = Depends(get_current_user)):
     return {
         "id": user["id"],
         "username": user["username"],
+        "shared_collector": bool(os.getenv("META_IG_ACCOUNT_ID")),
         "has_ig_session": bool(user.get("ig_session_id")),
         "has_gemini_key": bool(user.get("gemini_api_key")),
         "ig_session_preview": user["ig_session_id"][:10] + "..." if user.get("ig_session_id") else "",
@@ -182,6 +187,10 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
 
 @app.post("/api/reels/sync")
 def sync_inbox(user: dict = Depends(get_current_user)):
+    if os.getenv("META_IG_ACCOUNT_ID"):
+        raise HTTPException(423, "This deployment uses the shared Instagram collection.")
+    if not read_workspace(user["id"])[1].get("inbox_enabled"):
+        raise HTTPException(423, "Instagram inbox sync is paused. Review the account before enabling sync in Job applications.")
     session_id = user.get("ig_session_id")
     if not session_id:
         raise HTTPException(
@@ -191,6 +200,10 @@ def sync_inbox(user: dict = Depends(get_current_user)):
 
     try:
         inbox = fetch_inbox_reels(session_id)
+    except InstagramAccessRestricted as exc:
+        note = f"{exc} Inbox sync paused. Review your account in the Instagram app."
+        modify_workspace(user["id"], lambda s: s.update(inbox_enabled=False, sync_note=note))
+        raise HTTPException(423, note) from None
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -214,6 +227,8 @@ def sync_inbox(user: dict = Depends(get_current_user)):
         if success:
             new_indexed += 1
 
+    if not inbox.unavailable_chats and new_indexed + skipped == len(inbox.reels):
+        record_sync(user["id"])
     return {
         "status": "success",
         "total_found_in_inbox": len(inbox.reels),

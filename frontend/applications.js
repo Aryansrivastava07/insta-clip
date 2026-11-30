@@ -3,6 +3,55 @@ const reminders = document.getElementById("reminderForm");
 const appList = document.getElementById("applicationList");
 let queueState = null;
 let jobRequest = 0;
+const testEmail = document.getElementById("testEmail");
+const istTime = new Intl.DateTimeFormat("en-IN", {timeZone:"Asia/Kolkata", dateStyle:"medium", timeStyle:"short"});
+
+function updateReminderStatus(state) {
+  const stamp = value => value ? istTime.format(new Date(value)) + " IST" : "No timestamp recorded yet";
+  document.getElementById("lastSync").textContent = stamp(state.last_sync_at);
+  document.getElementById("lastEmail").textContent = stamp(state.last_email_at) +
+    (state.last_email_kind ? " · " + state.last_email_kind : "");
+  document.getElementById("deliveryState").textContent = [state.delivery, state.sync, queueState?.sheet_note].filter(Boolean).join(" ");
+  const messages = {
+    queued: "Queued for the email runner. Scheduled runs also pick up pending tests.",
+    sending: "Sending your test email…", sent: "Test email sent. Check your inbox for “InstaClip reminder test”.",
+    failed: "Test email failed. Check the sender settings and saved recipient.",
+    unconfirmed: "The runner could not confirm the send. Check your inbox before trying again."
+  };
+  document.getElementById("testEmailStatus").textContent = messages[state.test_state] ||
+    (!queueState?.email ? "Save a recipient email above to send a test." : "");
+  testEmail.disabled = !queueState?.email || !queueState.smtp_ready || ["queued", "sending"].includes(state.test_state);
+}
+
+testEmail.onclick = async () => {
+  const token = authToken;
+  testEmail.disabled = true;
+  try {
+    if (reminders.elements.email.value.trim() !== queueState.email) throw new Error("Save your new email address first.");
+    const state = await (await jobApi("/test-email", {method:"POST"})).json();
+    if (token === authToken) updateReminderStatus(state);
+  } catch (err) {
+    if (token !== authToken) return;
+    document.getElementById("testEmailStatus").textContent = err.message;
+    testEmail.disabled = false;
+  }
+};
+
+function openLinkedApplication() {
+  if (!queueState || !/^#applications(?:\/|$)/.test(location.hash)) return;
+  panel.open = true;
+  if (location.hash === "#applications") return;
+  let key;
+  try { key = decodeURIComponent(location.hash.slice("#applications/".length)); } catch { return; }
+  const lead = queueState.leads.find(item => item.id === key || Object.hasOwn(item.sources, key));
+  const card = lead && document.getElementById("application-" + lead.id);
+  if (!card) return showToast("This job is unavailable in the signed-in account.");
+  card.open = true;
+  const target = card.querySelector("[data-next-action]") || card.querySelector("summary");
+  target.focus({preventScroll:true});
+  card.scrollIntoView({block:"start"});
+}
+window.addEventListener("hashchange", openLinkedApplication);
 
 async function jobApi(path = "", options = {}) {
   const response = await fetch("/api/applications" + path, {
@@ -21,7 +70,8 @@ function resetApplications() {
   appList.replaceChildren();
   reminders.reset();
   panel.open = false;
-  for (const id of ["dailyDigest", "dueCount", "deliveryState"]) document.getElementById(id).textContent = "";
+  testEmail.disabled = true;
+  for (const id of ["dailyDigest", "dueCount", "deliveryState", "lastSync", "lastEmail", "testEmailStatus"]) document.getElementById(id).textContent = "";
 }
 
 async function loadApplications() {
@@ -31,16 +81,17 @@ async function loadApplications() {
     if (request !== jobRequest) return;
     queueState = state;
     reminders.elements.enabled.checked = state.enabled;
+    reminders.elements.inbox_enabled.checked = state.inbox_enabled;
     reminders.elements.email.value = state.email;
     document.getElementById("dueCount").textContent = state.due + " to review";
-    document.getElementById("scheduleHelp").textContent = "11 PM inbox sync · 9 AM digest · India time. " +
+    document.getElementById("scheduleHelp").textContent = "9 AM digest · India time. Enable inbox sync for new reels at 11 PM. " +
       (state.smtp_ready ? "Enter your email for a reminder outside the app." : "Email needs server setup. Your digest is available here.");
     document.getElementById("dailyDigest").textContent = state.digest || "Your first digest appears after the morning run.";
-    document.getElementById("deliveryState").textContent = [state.delivery, state.sync, state.sheet_note].filter(Boolean).join(" ");
+    updateReminderStatus(state);
     document.getElementById("publishSheet").classList.toggle("hidden", !state.sheet);
     appList.replaceChildren(...state.leads.map(applicationCard));
     if (!state.leads.length) appList.textContent = "Sync your inbox or add a job reel to start your queue.";
-    if (location.hash === "#applications") panel.open = true;
+    openLinkedApplication();
   } catch (error) {
     if (request === jobRequest) document.getElementById("deliveryState").textContent = error.message;
   }
@@ -109,6 +160,7 @@ document.getElementById("extensionDownload").onclick = async () => {
 
 function applicationCard(lead) {
   const card = document.createElement("details");
+  card.id = "application-" + lead.id;
   const job = lead.job;
   const title = [job.company, job.role].filter(Boolean).join(" · ") || "Job opportunity";
   const summary = node("summary", title + " — " + lead.action);
@@ -118,7 +170,11 @@ function applicationCard(lead) {
   const links = node("div", "");
   links.className = "filter-actions";
   links.append(externalLink("Source reel", Object.values(lead.sources)[0]));
-  if (lead.posting) links.append(externalLink("Open employer posting", lead.posting));
+  if (lead.posting) {
+    const posting = externalLink("Open employer posting", lead.posting);
+    if (lead.action === "Review posting") posting.dataset.nextAction = "";
+    links.append(posting);
+  }
   else links.append(externalLink("Find employer posting", "https://www.google.com/search?q=" + encodeURIComponent(title + " careers apply")));
   for (const c of lead.candidates || []) links.append(actionButton("Use " + c.title, () => changeLead(lead, "posting", {value: c.url})));
   card.append(links);
@@ -129,10 +185,12 @@ function applicationCard(lead) {
   }
   const controls = node("div", "");
   controls.className = "filter-actions";
-  controls.append(actionButton("Set posting link", async () => {
+  const setPosting = actionButton("Set posting link", async () => {
     const value = prompt("Employer application URL", lead.posting);
     if (value) await changeLead(lead, "posting", {value});
-  }));
+  });
+  if (!lead.posting) setPosting.dataset.nextAction = "";
+  controls.append(setPosting);
   const answer = async (label) => {
     if (!label) return;
     const value = prompt(label, lead.answers[label] || queueState.profile[label] || "");
@@ -144,7 +202,9 @@ function applicationCard(lead) {
     const val = lead.answers[q.label] || queueState.profile[q.label];
     const line = node("p", q.label + (q.required ? " (required)" : "") + (val ? " · Answer saved " : " "));
     if (q.options.length) line.append(node("small", q.options.join(" / ") + " "));
-    line.append(actionButton(val ? "Edit answer" : "Answer", () => answer(q.label)));
+    const button = actionButton(val ? "Edit answer" : "Answer", () => answer(q.label));
+    if (lead.action === "Answer " + q.label) button.dataset.nextAction = "";
+    line.append(button);
     card.append(line);
   }
   for (const label of Object.keys(lead.answers)) {
@@ -168,7 +228,9 @@ reminders.onsubmit = async e => {
   e.preventDefault();
   try {
     await jobApi("/settings", {method: "PUT", body: JSON.stringify({
-      enabled: reminders.elements.enabled.checked, email: reminders.elements.email.value.trim()
+      enabled: reminders.elements.enabled.checked, email: reminders.elements.email.value.trim(),
+      ...(reminders.elements.inbox_enabled.checked !== queueState?.inbox_enabled &&
+          {inbox_enabled: reminders.elements.inbox_enabled.checked})
     })});
     await loadApplications();
     showToast("Reminder settings saved.");
@@ -204,9 +266,14 @@ async function pollMorning() {
   if (!token || !currentUser) return;
   try {
     const data = await (await jobApi("/morning")).json();
-    if (token !== authToken || !data.enabled || !data.day) return;
+    if (token !== authToken || !queueState) return;
+    if (queueState.inbox_enabled !== data.inbox_enabled) {
+      queueState.inbox_enabled = data.inbox_enabled;
+      reminders.elements.inbox_enabled.checked = data.inbox_enabled;
+    }
+    updateReminderStatus(data);
+    if (!data.enabled || !data.day) return;
     document.getElementById("dailyDigest").textContent = data.digest;
-    document.getElementById("deliveryState").textContent = [data.delivery, queueState?.sync].filter(Boolean).join(" ");
     const key = "jobPrompt:" + currentUser.id;
     const day = new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Kolkata"}).format(new Date());
     if (day === data.day && localStorage.getItem(key) === "on" && localStorage.getItem(key + ":last") !== day &&

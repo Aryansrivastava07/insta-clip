@@ -11,7 +11,7 @@ if __name__ == "__main__":
     # Local reminder configuration; preserve the existing app/database environment.
     from dotenv import dotenv_values
     for name, value in dotenv_values(Path(__file__).with_name(".env")).items():
-        if value and (name.startswith("SMTP_") or name in {"APP_BASE_URL", "JOB_SHEETS", "GOOGLE_APPLICATION_CREDENTIALS"}):
+        if value and (name.startswith(("SMTP_", "META_")) or name in {"APP_BASE_URL", "JOB_SHEETS", "GOOGLE_APPLICATION_CREDENTIALS"}):
             os.environ.setdefault(name, value)
     port = int(os.environ.get("PORT", 8000))
     host = os.environ.get("HOST", "0.0.0.0")

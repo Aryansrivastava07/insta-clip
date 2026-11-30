@@ -18,6 +18,8 @@ model User {
   created_at      DateTime  @default(now())
   reels           Reel[]
   job_workspace   JobWorkspace?
+  collector_link  CollectorLink?
+  collector_shares CollectorShare[]
 
   @@map("users")
 }
@@ -52,4 +54,27 @@ model JobWorkspace {
   user     User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
 
   @@map("job_workspaces")
+}
+
+model CollectorLink {
+  user_id Int @id
+  code_hash String? @unique
+  expires Int @default(0)
+  candidate String?
+  sender String? @unique
+  linked_ms BigInt @default(0)
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  @@map("collector_links")
+}
+
+model CollectorShare {
+  event_key String @id
+  user_id Int
+  title String
+  url String
+  media_id String
+  received_ms BigInt
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  @@index([user_id, received_ms], map: "collector_shares_owner")
+  @@map("collector_shares")
 }

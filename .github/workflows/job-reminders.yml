@@ -14,6 +14,7 @@ on:
         options:
           - nightly
           - morning
+          - test-email
           - initialize-schema
 
 permissions:
@@ -67,6 +68,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           APP_BASE_URL: ${{ vars.APP_BASE_URL }}
+          COLLECTOR_ONLY: ${{ vars.COLLECTOR_ONLY || 'true' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}

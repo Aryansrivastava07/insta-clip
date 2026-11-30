@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from backend.ig_sync import InboxResult, _web_reels, fetch_inbox_reels
+from backend.ig_sync import InstagramAccessRestricted, InboxResult, _web_reels, fetch_inbox_reels
 
 
 def page(section, **fields):
@@ -50,10 +50,21 @@ class InboxSyncTests(unittest.TestCase):
     @patch("backend.ig_sync._fetch_web_reels")
     def test_inbox_errors_use_web_reader(self, web, session):
         web.return_value = InboxResult([], 0)
-        for status in (400, 404):
-            session.return_value.__enter__.return_value.get.return_value = Mock(status_code=status, url="")
-            self.assertIs(fetch_inbox_reels("test-session"), web.return_value)
-            web.assert_called_with("test-session")
+        session.return_value.__enter__.return_value.get.return_value = Mock(status_code=404, url="")
+        self.assertIs(fetch_inbox_reels("test-session"), web.return_value)
+        web.assert_called_with("test-session")
+
+    @patch("backend.ig_sync._fetch_web_reels")
+    @patch("backend.ig_sync.requests.Session")
+    def test_restrictions_never_fall_back(self, session, web):
+        for status, body in ((400, {}), (404, {"message": "challenge_required"}), (200, {"checkpoint_url": "check"}),
+                             (403, {}), (429, {})):
+            response = Mock(status_code=status, url="")
+            response.json.return_value = body
+            session.return_value.__enter__.return_value.get.return_value = response
+            with self.assertRaises(InstagramAccessRestricted):
+                fetch_inbox_reels("test-session")
+        web.assert_not_called()
 
     def test_web_reader_pages_and_deduplicates(self):
         def connection(nodes, cursor=None):

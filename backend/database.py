@@ -94,6 +94,18 @@ def init_db():
         )
     """)
 
+    cursor.executescript("""
+        CREATE TABLE IF NOT EXISTS collector_links (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            code_hash TEXT UNIQUE, expires INTEGER NOT NULL DEFAULT 0, candidate TEXT,
+            sender TEXT UNIQUE, linked_ms BIGINT NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS collector_shares (
+            event_key TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, url TEXT NOT NULL, media_id TEXT NOT NULL, received_ms BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS collector_shares_owner ON collector_shares(user_id, received_ms);
+    """)
     if "job_data" not in {r[1] for r in cursor.execute("PRAGMA table_info(reels)")}:
         cursor.execute("ALTER TABLE reels ADD COLUMN job_data TEXT")
     if "posted_on" not in {r[1] for r in cursor.execute("PRAGMA table_info(reels)")}:

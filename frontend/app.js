@@ -105,6 +105,7 @@ async function verifySession() {
 
 function logout() {
   localStorage.removeItem("instaclip_token");
+  resetCollector();
   resetApplications();
   authToken = null;
   currentUser = null;
@@ -115,6 +116,16 @@ function updateUserStatusUI() {
   const badge = document.getElementById("igStatusBadge");
   if (!badge || !currentUser) return;
 
+  const shared = Boolean(currentUser.shared_collector);
+  for (const el of [badge, document.getElementById("syncBtn"),
+    document.getElementById("igSessionInput").closest(".settings-guide"),
+    document.querySelector("[name=inbox_enabled]").closest("label")]) {
+    el.classList.toggle("hidden", shared);
+  }
+  if (shared) {
+    document.getElementById("collector").open = true;
+    return;
+  }
   if (currentUser.has_ig_session) {
     badge.className = "status-pill status-connected";
     badge.querySelector(".status-text").textContent = "IG: Connected";

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=application-queue-1">
+  <link rel="stylesheet" href="/static/style.css?v=application-queue-2">
 </head>
 <body class="dark-theme">
   <!-- AUTH MODAL / OVERLAY -->
@@ -82,17 +82,41 @@
 
     <!-- SEARCH & DISCOVERY BAR -->
     <main class="main-content">
+      <details id="collector" class="applications-panel">
+        <summary>Instagram collection</summary>
+        <div class="application-body">
+          <p id="collectorState" role="status"></p>
+          <p id="collectorCode" aria-live="polite"></p>
+          <div class="filter-actions">
+            <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
+            <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm Instagram account</button>
+            <button id="collectorUnlink" class="btn btn-secondary btn-sm hidden">Unlink</button>
+            <button id="collectorRefresh" class="btn btn-secondary btn-sm">Refresh collection</button>
+          </div>
+          <div id="collectorShares"></div>
+        </div>
+      </details>
       <details id="applications" class="applications-panel">
         <summary>Job applications <span id="dueCount"></span></summary>
         <div class="application-body">
           <form id="reminderForm" class="job-filters">
             <label class="jobs-only"><input type="checkbox" name="enabled"> Enable daily reminders</label>
+            <label class="jobs-only"><input type="checkbox" name="inbox_enabled"> Allow Instagram inbox sync</label>
             <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
             <button class="btn btn-primary btn-sm">Save reminders</button>
           </form>
           <p id="scheduleHelp"></p>
           <button type="button" class="btn btn-secondary btn-sm" id="browserPrompt">Enable browser reminders</button>
-          <p id="deliveryState" role="status"></p>
+          <section class="reminder-status" aria-labelledby="reminderStatusTitle">
+            <h3 id="reminderStatusTitle">Reminder status</h3>
+            <dl>
+              <dt>Last successful inbox sync</dt><dd id="lastSync">Loading…</dd>
+              <dt>Last email sent</dt><dd id="lastEmail">Loading…</dd>
+            </dl>
+            <p id="deliveryState" role="status"></p>
+            <button type="button" class="btn btn-secondary btn-sm" id="testEmail" disabled>Send test email</button>
+            <p id="testEmailStatus" role="status"></p>
+          </section>
           <details><summary>Morning digest</summary><pre id="dailyDigest"></pre></details>
           <div class="filter-actions">
             <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Download pipeline</button>
@@ -231,7 +255,8 @@
   <!-- TOAST NOTIFICATION CONTAINER -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=application-queue-1"></script>
-  <script src="/static/applications.js?v=1"></script>
+  <script src="/static/app.js?v=shared-inbox-1"></script>
+  <script src="/static/applications.js?v=2"></script>
+  <script src="/static/collector.js?v=1"></script>
 </body>
 </html>

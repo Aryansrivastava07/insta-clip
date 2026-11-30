@@ -1,5 +1,20 @@
 # Job reminders
 
+## Shared Instagram collector
+
+1. Use an available collector handle (for example a variation of `insta_clip`) and switch it to a professional Business or Creator account. Keep the Instagram and recovery-email logins with the account owner. In Instagram message settings, allow connected tools to access messages.
+2. Deploy this source revision to the branch connected to Render. Run **GitHub Actions ? InstaClip reminders ? initialize-schema** against the same Neon database used by Render to add the two collector tables. The GitHub nightly workflow now defaults to collection-only mode. Leave the old inbox reader paused.
+3. In Meta for Developers, create or select an app with the Instagram use case and choose **Instagram API with Instagram Login**. Add or authorize the collector professional account in the Instagram API setup; accept the tester invitation in Instagram if prompted. Use the numeric Instagram professional account ID shown here.
+4. Configure the following Render environment variables, then redeploy:
+   - `META_IG_ACCOUNT_ID` ? the collector?s numeric Instagram account ID.
+   - `META_IG_HANDLE` ? the actual collector username.
+   - `META_APP_SECRET` ? the signing app secret for the Instagram webhook app.
+   - `META_VERIFY_TOKEN` ? a long random value you generate yourself. Use exactly the same value in the callback form. It is distinct from the Meta access token and app secret.
+5. Configure the **Instagram** webhook callback as `https://instaclip-yszo.onrender.com/webhooks/instagram`. Enter the verification token, verify and save, then subscribe to the **messages** field. Enable the webhook subscription for the connected collector account in Instagram API setup. If doing the account subscription through the Graph API, use the Instagram Login host `graph.instagram.com`, your app?s supported API version and `POST /{IG_ACCOUNT_ID}/subscribed_apps` with `subscribed_fields=messages` and an authorized collector access token. Confirm the subscription with GET on the same edge. Keep the access token private; InstaClip's receive-only endpoint does not need it in Render.
+6. Use the permissions `instagram_business_basic` and `instagram_business_manage_messages`. Test with authorized roles in development. Follow the App Dashboard's review, privacy-policy, data-deletion and verification requirements for the selected use case, publish the app, and confirm ordinary non-tester DMs arrive before onboarding the public.
+7. In the hosted dashboard, open **Instagram collection**, click **Get linking code** and send that exact message in a one-to-one DM to the collector. Return to the dashboard and click **Confirm Instagram account** when the sender ID appears. Send a reel *after* confirmation. The dashboard refreshes while open; **Refresh collection** checks immediately. Unlinked shares must be resent. Unlinking stops future intake and preserves the saved collection.
+8. Pilot with two separate dashboard/Instagram accounts. Share the same public reel from both, then a private or unavailable reel. Verify each dashboard only lists its own receipts, and that repeated webhook deliveries create a single receipt. The collector preserves the metadata Meta delivers; it does not download videos or generate job applications.
+
 ## Free cloud deployment
 
 The Render Blueprint serves the dashboard. Neon stores accounts, reels and reminder state. GitHub Actions runs the nightly and morning jobs on Linux. A Cloudflare Worker sends the 14-minute health request independently.
@@ -18,7 +33,19 @@ Start InstaClip with `python run.py` or Docker Compose. SQLite creates the queue
 
 ## Morning prompts
 
-Open **Job applications**, select **Enable daily reminders**, then **Save reminders**. The server checks each minute. At 11 PM India time it syncs Instagram, checks saved reels for openings, and prepares supported drafts. At 9 AM it posts a digest containing jobs to review, missing information, and any inbox connection problem. Each open job returns in subsequent digests until filed, skipped or snoozed. Pending submission confirmations have a separate count.
+Each job in the email has its own next-action link. Opening it after sign-in expands the corresponding application, including when two source reels have since been grouped. Set `APP_BASE_URL` to the public dashboard URL in GitHub Actions variables (or in the local server environment).
+
+Under **Job applications → Reminder status**, the last successful full inbox sync and last email accepted by SMTP are shown in India time. Timestamps start with the first successful operations after this update. **Send test email** sends a separate message to the saved recipient and leaves the morning delivery slot available.
+
+Local installations send tests immediately through the configured SMTP sender. On Render, a test is queued in Neon and the next reminder workflow processes it using the existing GitHub SMTP secrets. To start the runner immediately from the button, set these optional **Render environment variables**:
+
+- `JOB_WORKFLOW_REPO` — your GitHub owner and repository, for example `YOUR_USERNAME/insta-clip`.
+- `JOB_WORKFLOW_TOKEN` — a fine-grained GitHub token restricted to that repository with **Actions: Read and write**.
+- `JOB_WORKFLOW_REF` — the deployed workflow branch if it differs from `main`.
+
+Deploy the updated workflow on the default branch before enabling dispatch. A manual **InstaClip reminders → test-email** run also processes pending tests. Repeated clicks are limited to one test per account per five minutes. The dashboard refreshes delivery status every minute.
+
+Open **Job applications**, select **Enable daily reminders**, then **Save reminders**. The 9 AM digest works from saved jobs with Instagram inbox sync paused. **Allow Instagram inbox sync** is a separate opt-in, initially off for both new and existing accounts. Leave it off while your account is locked. Once access has been restored through Instagram, you can enable it for manual sync and the 11 PM India-time inbox run. Instagram session rejection, account checks and rate limits pause inbox sync again. The original failure reason cannot be recovered from old workflow logs that recorded only the exception class. At 9 AM it posts a digest containing jobs to review, missing information, and any inbox connection problem. Each open job returns in subsequent digests until filed, skipped or snoozed. Pending submission confirmations have a separate count.
 
 Keep the server running for on-time delivery. A restart catches up the latest due nightly run and the current morning digest. A browser tab is only needed for browser notifications. Select **Enable browser reminders** in the app and grant the browser permission. Email works with the tab closed. On phones where browser notifications are unavailable, use email.
 

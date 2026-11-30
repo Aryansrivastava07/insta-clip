@@ -52,7 +52,7 @@ class ApplicationTests(unittest.TestCase):
     def test_morning_catch_up_and_retry(self):
         now = datetime(2026, 11, 29, 10, tzinfo=jobs.IST)
         sync = Mock(return_value={"new_indexed": 1, "unavailable_chats": 0})
-        store.modify(self.uid, lambda s: s.update(enabled=True, email="me@example.com"))
+        store.modify(self.uid, lambda s: s.update(enabled=True, inbox_enabled=True, email="me@example.com"))
         with patch.object(jobs, "load_questions", return_value=[]), patch.object(jobs, "send_email") as send:
             send.side_effect = OSError()
             with self.assertRaises(OSError):
@@ -77,7 +77,7 @@ class ApplicationTests(unittest.TestCase):
 
     def test_external_jobs_run_independently_and_morning_retry_deduplicates(self):
         now = datetime(2026, 11, 29, 23, tzinfo=jobs.IST)
-        store.modify(self.uid, lambda s: s.update(enabled=True, email="me@example.com"))
+        store.modify(self.uid, lambda s: s.update(enabled=True, inbox_enabled=True, email="me@example.com"))
         sync = Mock(return_value={"new_indexed": 1, "unavailable_chats": 0})
         with patch.object(jobs, "prepare"), patch.object(jobs, "send_email") as send:
             jobs.tick(self.user, now, sync, task="nightly")
@@ -88,3 +88,38 @@ class ApplicationTests(unittest.TestCase):
             send.assert_called_once()
             sync.assert_called_once()
 
+
+    def test_paused_inbox_preserves_morning_digest(self):
+        store.modify(self.uid, lambda s: s.update(enabled=True, email="me@example.com"))
+        sync = Mock()
+        with patch.object(jobs, "prepare"), patch.object(jobs, "send_email") as send:
+            jobs.tick(self.user, datetime(2026, 11, 30, 9, tzinfo=jobs.IST), sync)
+        sync.assert_not_called()
+        send.assert_called_once()
+        self.assertTrue(store.read(self.uid)[1]["last_email_at"])
+
+    def test_links_escape_content_and_identify_job(self):
+        state = store.read(self.uid)[1]
+        state["leads"][self.key]["job"]["company"] = "<Company & Co>"
+        with patch.dict(os.environ, {"APP_BASE_URL": "https://example.org/"}):
+            text, html = jobs.digest_content(state, "2099-01-01")
+        link = "https://example.org/#applications/" + self.key
+        self.assertIn(link, text)
+        self.assertIn('href="' + link + '"', html)
+        self.assertIn("&lt;Company &amp; Co&gt;", html)
+
+    def test_queued_test_uses_saved_recipient_and_preserves_digest_slot(self):
+        store.modify(self.uid, lambda s: s.update(email="saved@example.com", morning_run={"done": "2026-11-30"}))
+        with patch.dict(os.environ, {"JOB_SCHEDULER": "external", "EXTERNAL_EMAIL_ENABLED": "true",
+                                     "JOB_WORKFLOW_TOKEN": ""}), patch.object(jobs, "send_email") as send:
+            self.assertEqual(jobs.request_test_email(self.user)["test_state"], "queued")
+            jobs.request_test_email(self.user)
+            send.assert_not_called()
+            jobs.process_test_email(self.uid)
+            jobs.process_test_email(self.uid)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], "saved@example.com")
+            state = store.read(self.uid)[1]
+            self.assertEqual(state["test_email"]["status"], "sent")
+            self.assertEqual(state["last_email_kind"], "Test")
+            self.assertEqual(state["morning_run"], {"done": "2026-11-30"})

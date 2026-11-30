@@ -13,7 +13,8 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from urllib.parse import urlsplit
+from html import escape
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import requests
@@ -172,12 +173,28 @@ def sheet_id(user):
     return json.loads(os.getenv("JOB_SHEETS", "{}")).get(user["username"], "")
 
 
+def reminder_status(state):
+    test = state.get("test_email", {})
+    test_state = test.get("status", "")
+    if test_state == "sending" and test.get("started", 0) + 300 < time.time():
+        test_state = "unconfirmed"
+    return {"last_sync_at": state.get("last_sync_at"), "last_email_at": state.get("last_email_at"),
+            "last_email_kind": state.get("last_email_kind"), "test_state": test_state,
+            "inbox_enabled": state.get("inbox_enabled", False),
+            "test_requested_at": test.get("requested_at"), "sync": state.get("sync_note", ""),
+            "delivery": state.get("delivery", "")}
+
+
+def record_sync(uid):
+    modify(uid, lambda s: s.update(last_sync_at=datetime.now(IST).isoformat()))
+
+
 def snapshot(uid, user):
     state = read(uid)[1]
     profile = state.get("profile", {})
     return {"enabled": state.get("enabled", False), "email": state.get("email", ""), "smtp_ready": smtp_ready(),
-            "sync": state.get("sync_note", ""), "digest": state.get("digest", ""),
-            "delivery": state.get("delivery", ""), "sheet": sheet_id(user), "sheet_note": state.get("sheet_note", ""),
+            **reminder_status(state), "digest": state.get("digest", ""),
+            "sheet": sheet_id(user), "sheet_note": state.get("sheet_note", ""),
             "profile": profile, "due": len(due_leads(state, today())),
             "leads": [dict(v, action=next_action(v, profile)) for v in state.get("leads", {}).values()]}
 
@@ -192,7 +209,7 @@ def queue(user=Depends(get_current_user)):
 def morning_update(user=Depends(get_current_user)):
     state = read(user["id"])[1]
     return {"day": state.get("digest_day", ""), "digest": state.get("digest", ""),
-            "enabled": state.get("enabled", False), "delivery": state.get("delivery", "")}
+            "enabled": state.get("enabled", False), **reminder_status(state)}
 
 
 @router.get("/autofill.zip")
@@ -208,6 +225,7 @@ def extension_download(user=Depends(get_current_user)):
 
 class Preferences(BaseModel):
     enabled: bool
+    inbox_enabled: bool | None = None
     email: str = Field(default="", max_length=254)
 
 
@@ -218,7 +236,14 @@ def preferences(req: Preferences, user=Depends(get_current_user)):
         raise HTTPException(422, "Enter one valid email address.")
     if email and not smtp_ready():
         raise HTTPException(422, "Configure email on the reminder runner before saving a recipient.")
-    modify(user["id"], lambda s: s.update(enabled=req.enabled, email=email))
+    def save(s):
+        if req.inbox_enabled is not None and req.inbox_enabled != s.get("inbox_enabled", False):
+            s.update(inbox_enabled=req.inbox_enabled, sync_note="Instagram inbox sync enabled." if req.inbox_enabled
+                     else "Instagram inbox sync paused. Reminders use saved jobs.")
+        if email != s.get("email"):
+            s.pop("test_email", None)
+        s.update(enabled=req.enabled, email=email)
+    modify(user["id"], save)
     return {"saved": True}
 
 
@@ -338,13 +363,15 @@ def publish(user=Depends(get_current_user)):
     return {"saved": True}
 
 
-def send_email(address, body, date_key, uid):
+def send_email(address, body, date_key, uid, *, html=None, subject="Your InstaClip job reminders"):
     msg = EmailMessage()
     msg["From"] = os.environ["SMTP_FROM"]
     msg["To"] = address
-    msg["Subject"] = "Your InstaClip job reminders"
+    msg["Subject"] = subject
     msg["Message-ID"] = f"<instaclip-{uid}-{date_key}@{msg['From'].split('@')[-1].strip('>')}>"
     msg.set_content(body)
+    if html:
+        msg.add_alternative(html, subtype="html")
     context = ssl.create_default_context()
     port = int(os.getenv("SMTP_PORT", "587"))
     connection = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
@@ -356,19 +383,94 @@ def send_email(address, body, date_key, uid):
         smtp.send_message(msg)
 
 
-def digest_text(state, day):
+def process_test_email(uid):
+    def claim(s):
+        test = s.get("test_email", {})
+        if test.get("status") == "queued" and s.get("email"):
+            test.update(status="sending", started=time.time())
+            return test["id"], s["email"]
+    pending = modify(uid, claim)
+    if not pending:
+        return
+    request_id, address = pending
+
+    def finish(s, status):
+        if s.get("test_email", {}).get("id") == request_id:
+            s["test_email"]["status"] = status
+        if status == "sent":
+            s.update(last_email_at=datetime.now(IST).isoformat(), last_email_kind="Test")
+    try:
+        send_email(address, "Your InstaClip reminder sender is working. Your daily schedule is unchanged.",
+                   request_id, uid, subject="InstaClip reminder test")
+    except Exception:
+        modify(uid, lambda s: finish(s, "failed"))
+        raise
+    modify(uid, lambda s: finish(s, "sent"))
+
+
+@router.post("/test-email")
+def request_test_email(user=Depends(get_current_user)):
+    uid = user["id"]
+    if not smtp_ready():
+        raise HTTPException(422, "Configure the reminder email sender first.")
+    def enqueue(s):
+        if not s.get("email"):
+            raise HTTPException(422, "Save your reminder email address first.")
+        if reminder_status(s)["test_state"] in {"queued", "sending"}:
+            return False
+        if s.get("test_requested_time", 0) + 300 > time.time():
+            raise HTTPException(429, "Wait five minutes between test emails.")
+        s.update(test_requested_time=time.time(), test_email={"id": uuid4().hex, "status": "queued",
+                 "requested_at": datetime.now(IST).isoformat()})
+        return True
+    if modify(uid, enqueue):
+        if os.getenv("JOB_SCHEDULER") != "external":
+            try:
+                process_test_email(uid)
+            except Exception:
+                raise HTTPException(502, "Test email failed. Check the sender settings and try again.")
+        else:
+            repo = os.getenv("JOB_WORKFLOW_REPO", "")
+            token = os.getenv("JOB_WORKFLOW_TOKEN")
+            if token and re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+                try:
+                    res = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/job-reminders.yml/dispatches",
+                                        headers={"Authorization": f"Bearer {token}"},
+                                        json={"ref": os.getenv("JOB_WORKFLOW_REF", "main"), "inputs": {"task": "test-email"}},
+                                        timeout=10, allow_redirects=False)
+                    res.raise_for_status()
+                except requests.RequestException:
+                    LOG.warning("Test email dispatch unavailable; next reminder run will handle the request.")
+    return reminder_status(read(uid)[1])
+
+
+def digest_content(state, day):
     due = due_leads(state, day)
-    lines = [f"{len(due)} job application(s) to review.", state.get("sync_note", "")]
-    for v in due:
+    overview = f"{len(due)} job application(s) to review."
+    lines = [overview, state.get("sync_note", "")]
+    rich = [f"<h2>{escape(overview)}</h2>", f"<p>{escape(lines[1])}</p>"]
+    base = os.getenv("APP_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "http://localhost:" + os.getenv("PORT", "8000")
+    queue_url = base.rstrip("/") + "/#applications"
+    checks = [v for v in state.get("leads", {}).values() if v["status"] == "Check confirmation"]
+    for v in due + checks:
+        if checks and v is checks[0]:
+            heading = f"Check submission confirmation for {len(checks)} application(s)."
+            lines.append(heading)
+            rich.append(f"<h3>{heading}</h3>")
         j = v["job"]
-        lines.append(" · ".join(filter(None, [j.get("company") or "Company unspecified",
-                    j.get("role") or "Role unspecified", j.get("deadline"), next_action(v, state.get("profile", {}))])))
-    checks = sum(v["status"] == "Check confirmation" for v in state.get("leads", {}).values())
-    if checks:
-        lines.append(f"Check submission confirmation for {checks} application(s).")
-    if os.getenv("APP_BASE_URL"):
-        lines.append(os.environ["APP_BASE_URL"].rstrip("/") + "/#applications")
-    return "\n".join(filter(None, lines))
+        title = " · ".join(filter(None, [j.get("company") or "Company unspecified",
+                             j.get("role") or "Role unspecified", j.get("deadline")]))
+        action = next_action(v, state.get("profile", {}))
+        url = queue_url + "/" + quote(v["id"], safe="")
+        lines.append(f"{title}\n{action}: {url}")
+        rich.append(f'<p><strong>{escape(title)}</strong><br><a href="{escape(url)}">{escape(action)}</a></p>')
+    lines.append(queue_url)
+    rich.append(f'<p><a href="{escape(queue_url)}">Open job applications</a></p>')
+    return "\n".join(filter(None, lines)), "".join(rich)
+
+
+def digest_text(state, day):
+    return digest_content(state, day)[0]
 
 
 def run_slot(uid, kind, day, callback):
@@ -397,13 +499,21 @@ def tick(user, now, sync, task=None):
     day = now.date()
     night = day if now.hour >= 23 else day - timedelta(days=1)
     def nightly():
+        if os.getenv("META_IG_ACCOUNT_ID") or os.getenv("COLLECTOR_ONLY") == "true" or not read(uid)[1].get("inbox_enabled"):
+            prepare(uid)
+            return
         try:
             result = sync(user=user)
             note = f"Nightly sync on {night}: {result['new_indexed']} new reels."
             if result["unavailable_chats"]:
                 note += " Some chats were unavailable."
-        except Exception:
-            note = f"Nightly sync on {night} could not finish. Check Instagram in Settings and retry Sync Inbox."
+        except Exception as exc:
+            if isinstance(exc, HTTPException) and exc.status_code == 423:
+                prepare(uid)
+                if task == "nightly":
+                    raise
+                return
+            note = f"Nightly sync on {night} could not finish. Check the inbox connection in Settings."
             if task == "nightly":
                 modify(uid, lambda s: s.update(sync_note=note))
                 prepare(uid)
@@ -413,18 +523,18 @@ def tick(user, now, sync, task=None):
 
     def morning():
         state = read(uid)[1]
-        body = digest_text(state, day.isoformat())
+        body, html = digest_content(state, day.isoformat())
         modify(uid, lambda s: s.update(digest=body, digest_day=day.isoformat()))
         if state.get("email"):
             try:
-                send_email(state["email"], body, day.isoformat(), uid)
+                send_email(state["email"], body, day.isoformat(), uid, html=html)
             except Exception:
                 modify(uid, lambda s: s.update(delivery="Email delivery failed. A retry is pending."))
                 raise
-            delivery = f"Email sent on {day}."
+            modify(uid, lambda s: s.update(last_email_at=datetime.now(IST).isoformat(), last_email_kind="Digest",
+                                           delivery=f"Email sent on {day}."))
         else:
-            delivery = f"Morning digest ready in InstaClip for {day}."
-        modify(uid, lambda s: s.update(delivery=delivery))
+            modify(uid, lambda s: s.update(delivery=f"Morning digest ready in InstaClip for {day}."))
 
     if task in (None, "nightly"):
         run_slot(uid, "night_run", night.isoformat(), nightly)

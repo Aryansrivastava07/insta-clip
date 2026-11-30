@@ -21,6 +21,10 @@ class InboxEndpointUnavailable(ValueError):
     pass
 
 
+class InstagramAccessRestricted(ValueError):
+    """A user-facing reason to stop inbox access until the owner reviews it."""
+
+
 @dataclass
 class InboxResult:
     reels: list
@@ -94,10 +98,22 @@ def _read_page(client, path, params, section, collection):
     except requests.RequestException as exc:
         raise ValueError("Could not reach Instagram. Try syncing again.") from exc
     if response.status_code == 429:
-        raise ValueError("Instagram is rate limiting inbox access. Try again later.")
+        raise InstagramAccessRestricted("Instagram rate limited inbox access.")
     if response.status_code in (401, 403) or "/accounts/login" in response.url:
-        raise ValueError("Instagram rejected the session. Refresh your sessionid in Settings.")
-    if section == "inbox" and response.status_code in (400, 404):
+        raise InstagramAccessRestricted("Instagram rejected the saved session.")
+    if any(path in response.url for path in ("/challenge/", "/checkpoint/", "/accounts/suspended")):
+        raise InstagramAccessRestricted("Instagram requested an account check.")
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and (data.get("challenge") or data.get("checkpoint_url") or
+            data.get("message") in ("challenge_required", "checkpoint_required", "login_required", "feedback_required",
+                                    "consent_required")):
+        raise InstagramAccessRestricted("Instagram requested an account check.")
+    if response.status_code == 400:
+        raise InstagramAccessRestricted("Instagram declined the inbox request (HTTP 400).")
+    if section == "inbox" and response.status_code == 404:
         raise InboxEndpointUnavailable()
     if response.status_code == 404:
         if section == "thread":
@@ -105,10 +121,6 @@ def _read_page(client, path, params, section, collection):
         raise ValueError("Instagram returned HTTP 404 for the Direct inbox. Sync could not read the chat list.")
     if response.status_code != 200:
         raise ValueError(f"Instagram returned HTTP {response.status_code} while reading your chats.")
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise ValueError("Instagram did not return chat data. Check your Instagram login.") from exc
     page = data.get(section) if isinstance(data, dict) else None
     if not isinstance(page, dict) or not isinstance(page.get(collection), list):
         raise ValueError("Instagram did not provide chat data. Check your account for a login challenge.")
@@ -256,8 +268,8 @@ def _fetch_web_reels(session_id):
                     and "fb_api_req_friendly_name=PolarisDirectInboxQuery" in (response.request.post_data or ""),
                     timeout=45000) as initial:
                 page.goto("https://www.instagram.com/direct/inbox/", wait_until="domcontentloaded")
-                if "/accounts/login" in page.url or "/challenge/" in page.url:
-                    raise ValueError("Open Instagram, complete sign-in, and refresh the sessionid in Settings.")
+                if any(path in page.url for path in ("/accounts/login", "/challenge/", "/checkpoint/", "/accounts/suspended")):
+                    raise InstagramAccessRestricted("Instagram requested sign-in or an account check.")
             mailbox = initial.value.json()["data"]["get_slide_mailbox_for_iris_subscription"]
             script = Path(__file__).with_name("instagram_web_query.js").read_text(encoding="utf-8")
             return _web_reels(mailbox, lambda name, variables: page.evaluate(script, [name, variables]))

@@ -711,3 +711,13 @@ body {
 #applicationList > details { display: block; border-top: 1px solid var(--border-color); padding-bottom: 12px; }
 #applicationList > details > * + * { margin-top: 10px; }
 #browserPrompt { justify-self: start; }
+.reminder-status {
+  padding: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+.reminder-status h3 { font-size: 1rem; }
+.reminder-status dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 10px 0; }
+.reminder-status dt { color: var(--text-muted); }
+.reminder-status dd { margin: 0; }
+.reminder-status button { margin: 8px 0; }
