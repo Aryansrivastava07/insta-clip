@@ -85,7 +85,10 @@
       <details id="collector" class="applications-panel">
         <summary>Instagram collection</summary>
         <div class="application-body">
-          <p id="collectorState" role="status"></p>
+          <div class="filter-actions">
+            <span id="collectorLoader" class="spinner hidden" aria-hidden="true"></span>
+            <p id="collectorState" role="status"></p>
+          </div>
           <p id="collectorCode" aria-live="polite"></p>
           <div class="filter-actions">
             <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
@@ -257,6 +260,6 @@
 
   <script src="/static/app.js?v=shared-inbox-1"></script>
   <script src="/static/applications.js?v=2"></script>
-  <script src="/static/collector.js?v=1"></script>
+  <script src="/static/collector.js?v=2"></script>
 </body>
 </html>
