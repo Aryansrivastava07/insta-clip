@@ -1,4 +1,4 @@
-"""Signed inbound Instagram/Telegram messages and verified, per-user reel collections."""
+"""Signed inbound Telegram messages and verified, per-user reel collections."""
 import hashlib
 import hmac
 import json
@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 
 import requests
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -20,7 +19,6 @@ from auth import get_current_user
 
 router = APIRouter()
 CODE = re.compile(r"CLIP-[A-F0-9]{10}")
-PERMALINK = re.compile(r"https://(?:www\.)?instagram\.com/(?:reels?|p|share(?:/reel)?)/[A-Za-z0-9_-]+/?", re.I)
 HTTPS_URL = re.compile(r"https://[^\s<>\"']+", re.I)
 _TG_HANDLE_CACHE = {}
 _SHARE_PROCESSOR = None
@@ -38,15 +36,6 @@ def sql(statement, *args, rows=False):
     with closing(database.get_sqlite_conn()) as conn, conn:
         cursor = conn.execute(re.sub(r"\$(\d+)", r"?\1", statement), args)
         return [dict(r) for r in cursor.fetchall()] if rows else cursor.rowcount
-
-
-def collector_id():
-    return os.environ.get("META_IG_ACCOUNT_ID", "").strip()
-
-
-def meta_configured():
-    return all((collector_id(), os.getenv("META_APP_SECRET"), os.getenv("META_VERIFY_TOKEN"),
-                os.getenv("META_IG_HANDLE")))
 
 
 def telegram_token():
@@ -88,10 +77,6 @@ def telegram_webhook_secret():
     return hmac.new(token.encode(), b"instaclip-tg-webhook", hashlib.sha256).hexdigest()[:32]
 
 
-def configured():
-    return meta_configured() or telegram_configured()
-
-
 def fingerprint(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -130,13 +115,9 @@ def register_telegram_webhook(base_url: str) -> bool:
         return False
 
 
-def _display_sender(raw: str) -> str:
-    if not raw:
-        return ""
-    if raw.startswith("tg:"):
-        return raw
-    prefix = collector_id() + ":" if collector_id() else ""
-    return raw.removeprefix(prefix) if prefix else raw
+def _tg_sender(value: str) -> str:
+    value = (value or "").strip()
+    return value if value.startswith("tg:") else f"tg:{value}"
 
 
 @router.get("/api/collector")
@@ -146,28 +127,21 @@ def collection(user=Depends(get_current_user)):
     link = links[0] if links else {}
     raw_active = link.get("sender") or ""
     raw_candidate = link.get("candidate") or ""
-    active = _display_sender(raw_active)
-    candidate = _display_sender(raw_candidate) if link.get("expires", 0) > time.time() else ""
-    shares = sql("SELECT title,url,media_id,received_ms FROM collector_shares WHERE user_id=$1 ORDER BY received_ms DESC,event_key",
-                 uid, rows=True)
+    active = raw_active if raw_active.startswith("tg:") else ""
+    candidate = raw_candidate if (raw_candidate.startswith("tg:") and link.get("expires", 0) > time.time()) else ""
+    shares = sql(
+        "SELECT title,url,media_id,received_ms FROM collector_shares WHERE user_id=$1 ORDER BY received_ms DESC,event_key",
+        uid,
+        rows=True,
+    )
     tg_on = telegram_configured()
-    meta_on = meta_configured()
     tg_handle = telegram_handle() if tg_on else ""
-    ig_handle = os.getenv("META_IG_HANDLE", "").lstrip("@") if meta_on else ""
-    if active.startswith("tg:") or candidate.startswith("tg:") or (tg_on and not meta_on):
-        channel = "telegram"
-        handle = tg_handle
-    else:
-        channel = "instagram"
-        handle = ig_handle
     return {
-        "handle": handle,
+        "handle": tg_handle,
         "telegram_handle": tg_handle,
-        "instagram_handle": ig_handle,
-        "channel": channel,
-        "configured": bool(configured()),
+        "channel": "telegram",
+        "configured": tg_on,
         "telegram_configured": tg_on,
-        "meta_configured": meta_on,
         "sender": active,
         "candidate": candidate,
         "expires": link.get("expires", 0),
@@ -177,15 +151,20 @@ def collection(user=Depends(get_current_user)):
 
 @router.post("/api/collector/code")
 def issue_code(user=Depends(get_current_user)):
-    if not configured():
-        raise HTTPException(503, "The collector is awaiting bot setup.")
+    if not telegram_configured():
+        raise HTTPException(503, "The Telegram bot is not configured.")
     code = "CLIP-" + secrets.token_hex(5).upper()
     expires = int(time.time()) + 600
-    changed = sql("""INSERT INTO collector_links(user_id,code_hash,expires) VALUES ($1,$2,$3)
-        ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash,expires=excluded.expires,candidate=NULL
-        WHERE collector_links.sender IS NULL""", user["id"], fingerprint(code), expires)
+    changed = sql(
+        """INSERT INTO collector_links(user_id,code_hash,expires) VALUES ($1,$2,$3)
+           ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash,expires=excluded.expires,candidate=NULL
+           WHERE collector_links.sender IS NULL OR collector_links.sender NOT LIKE 'tg:%'""",
+        user["id"],
+        fingerprint(code),
+        expires,
+    )
     if not changed:
-        raise HTTPException(409, "Unlink the existing account first.")
+        raise HTTPException(409, "Unlink the existing Telegram account first.")
     return {"code": code, "expires": expires}
 
 
@@ -195,19 +174,25 @@ class Confirmation(BaseModel):
 
 @router.post("/api/collector/confirm")
 def confirm(body: Confirmation, user=Depends(get_current_user)):
-    key = body.sender if body.sender.startswith("tg:") else (collector_id() + ":" + body.sender)
+    key = _tg_sender(body.sender)
     try:
-        changed = sql("""UPDATE collector_links SET sender=candidate, candidate=NULL, code_hash=NULL, expires=0,
-            linked_ms=$1 WHERE user_id=$2 AND candidate=$3 AND sender IS NULL AND expires>$4
-            AND NOT EXISTS (SELECT 1 FROM collector_links WHERE sender=$3)""",
-            int(time.time()*1000), user["id"], key, int(time.time()))
+        changed = sql(
+            """UPDATE collector_links SET sender=candidate, candidate=NULL, code_hash=NULL, expires=0,
+               linked_ms=$1 WHERE user_id=$2 AND candidate=$3
+               AND (sender IS NULL OR sender NOT LIKE 'tg:%') AND expires>$4
+               AND NOT EXISTS (SELECT 1 FROM collector_links WHERE sender=$3)""",
+            int(time.time() * 1000),
+            user["id"],
+            key,
+            int(time.time()),
+        )
     except Exception:
         # Concurrent confirmations are settled by the unique sender constraint.
         if not sql("SELECT 1 FROM collector_links WHERE sender=$1", key, rows=True):
             raise
         changed = 0
     if not changed:
-        raise HTTPException(409, "Code expired, changed, or sender already linked. Refresh the collection.")
+        raise HTTPException(409, "Code expired, changed, or Telegram chat already linked. Refresh the collection.")
     return {"linked": True}
 
 
@@ -232,16 +217,6 @@ def setup_telegram_webhook(request: Request, user=Depends(get_current_user)):
     return {"ok": True, "webhook": base_url.rstrip("/") + "/webhooks/telegram", "handle": telegram_handle()}
 
 
-@router.get("/webhooks/instagram", response_class=PlainTextResponse)
-def verify(request: Request):
-    params = request.query_params
-    token = os.getenv("META_VERIFY_TOKEN", "")
-    if not token or params.get("hub.mode") != "subscribe" or not hmac.compare_digest(
-            token.encode(), params.get("hub.verify_token", "").encode()):
-        raise HTTPException(403, "Verification failed.")
-    return params.get("hub.challenge", "")
-
-
 def safe_link(value):
     if not isinstance(value, str):
         return ""
@@ -250,75 +225,6 @@ def safe_link(value):
         return value if u.scheme == "https" and u.hostname and not u.username and not u.password else ""
     except ValueError:
         return ""
-
-
-def save_messages(payload):
-    collector = collector_id()
-    if payload.get("object") != "instagram":
-        return []
-    queued = []
-    for entry in payload.get("entry", []):
-        if str(entry.get("id")) != collector:
-            continue
-        for event in entry.get("messaging", []):
-            sender = str((event.get("sender") or {}).get("id", ""))
-            msg = event.get("message") or {}
-            mid = msg.get("mid")
-            stamp = event.get("timestamp")
-            if (str((event.get("recipient") or {}).get("id")) != collector or not sender.isdecimal()
-                    or sender == collector or msg.get("is_echo") or not mid or not isinstance(stamp, int)):
-                continue
-            owner = collector + ":" + sender
-            text = (msg.get("text") or "").strip()
-            if CODE.fullmatch(text.upper()):
-                sql("""UPDATE collector_links SET candidate=$1,code_hash=NULL WHERE code_hash=$2
-                    AND expires>$3 AND sender IS NULL AND candidate IS NULL""",
-                    owner, fingerprint(text.upper()), int(time.time()))
-                continue
-            attachments = [(i, a.get("payload") or {}) for i, a in enumerate(msg.get("attachments") or [])
-                           if a.get("type") in ("ig_reel", "reel", "ig_post", "share")]
-            if not attachments:
-                attachments = [(i, {"url": m[0]}) for i, m in enumerate(PERMALINK.finditer(text))]
-            if not attachments and msg.get("is_unsupported"):
-                attachments = [(0, {})]
-            for index, item in attachments:
-                event_key = fingerprint(json.dumps([collector, mid, index]))
-                inserted = sql("""INSERT INTO collector_shares(event_key,title,url,media_id,received_ms,user_id)
-                    SELECT $1,$2,$3,$4,$5,user_id FROM collector_links WHERE sender=$6 AND linked_ms <= $5
-                    ON CONFLICT(event_key) DO NOTHING""", event_key, str(item.get("title") or "")[:2000],
-                    safe_link(item.get("url")), str(item.get("reel_video_id") or item.get("ig_post_media_id") or
-                    item.get("video_id") or item.get("id") or ""), stamp, owner)
-                if inserted:
-                    rows = sql("SELECT user_id FROM collector_links WHERE sender=$1", owner, rows=True)
-                    if rows and safe_link(item.get("url")):
-                        queued.append((rows[0]["user_id"], safe_link(item.get("url")), str(item.get("title") or ""), None))
-    return queued
-
-
-@router.post("/webhooks/instagram")
-async def receive(request: Request, background_tasks: BackgroundTasks):
-    secret = os.getenv("META_APP_SECRET")
-    if not secret or not collector_id():
-        raise HTTPException(503, "Collector is not configured.")
-    raw = bytearray()
-    async for chunk in request.stream():
-        if len(raw) + len(chunk) > 2_000_000:
-            raise HTTPException(413, "Webhook payload too large.")
-        raw.extend(chunk)
-    signature = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(signature.encode(), request.headers.get("x-hub-signature-256", "").encode()):
-        raise HTTPException(403, "Invalid signature.")
-    try:
-        payload = json.loads(raw)
-    except (ValueError, UnicodeError):
-        raise HTTPException(400, "Invalid payload.")
-    if not isinstance(payload, dict):
-        raise HTTPException(400, "Invalid payload.")
-    queued = await run_in_threadpool(save_messages, payload)
-    if _SHARE_PROCESSOR and queued:
-        for uid, url, text, chat_id in queued:
-            background_tasks.add_task(_SHARE_PROCESSOR, uid, url=url, text=text, notify_chat_id=chat_id)
-    return {"received": True}
 
 
 def _extract_telegram_urls(msg: dict, text: str) -> list[str]:
@@ -351,8 +257,10 @@ def process_telegram_update(payload: dict):
         code = code_match.group(1)
         changed = sql(
             """UPDATE collector_links SET candidate=$1,code_hash=NULL WHERE code_hash=$2
-               AND expires>$3 AND sender IS NULL AND candidate IS NULL""",
-            owner, fingerprint(code), int(time.time()),
+               AND expires>$3 AND (sender IS NULL OR sender NOT LIKE 'tg:%') AND candidate IS NULL""",
+            owner,
+            fingerprint(code),
+            int(time.time()),
         )
         if changed:
             return ("reply", chat_id, "Code received! Return to InstaClip and click 'Confirm Telegram account' to finish linking.")
@@ -384,7 +292,12 @@ def process_telegram_update(payload: dict):
         inserted = sql(
             """INSERT INTO collector_shares(event_key,title,url,media_id,received_ms,user_id)
                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(event_key) DO NOTHING""",
-            event_key, title, safe_link(url), "", stamp, uid,
+            event_key,
+            title,
+            safe_link(url),
+            "",
+            stamp,
+            uid,
         )
         if inserted:
             queued.append((uid, url, text, chat_id))

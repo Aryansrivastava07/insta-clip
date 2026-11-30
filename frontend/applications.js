@@ -81,16 +81,15 @@ async function loadApplications() {
     if (request !== jobRequest) return;
     queueState = state;
     reminders.elements.enabled.checked = state.enabled;
-    reminders.elements.inbox_enabled.checked = state.inbox_enabled;
     reminders.elements.email.value = state.email;
     document.getElementById("dueCount").textContent = state.due + " to review";
-    document.getElementById("scheduleHelp").textContent = "9 AM digest · India time. Enable inbox sync for new reels at 11 PM. " +
+    document.getElementById("scheduleHelp").textContent = "9 AM digest · India time. Nightly job prep runs at 11 PM. " +
       (state.smtp_ready ? "Enter your email for a reminder outside the app." : "Email needs server setup. Your digest is available here.");
     document.getElementById("dailyDigest").textContent = state.digest || "Your first digest appears after the morning run.";
     updateReminderStatus(state);
     document.getElementById("publishSheet").classList.toggle("hidden", !state.sheet);
     appList.replaceChildren(...state.leads.map(applicationCard));
-    if (!state.leads.length) appList.textContent = "Sync your inbox or add a job reel to start your queue.";
+    if (!state.leads.length) appList.textContent = "Share a job reel via Telegram or PWA, or add one manually to start your queue.";
     openLinkedApplication();
   } catch (error) {
     if (request === jobRequest) document.getElementById("deliveryState").textContent = error.message;
@@ -228,9 +227,7 @@ reminders.onsubmit = async e => {
   e.preventDefault();
   try {
     await jobApi("/settings", {method: "PUT", body: JSON.stringify({
-      enabled: reminders.elements.enabled.checked, email: reminders.elements.email.value.trim(),
-      ...(reminders.elements.inbox_enabled.checked !== queueState?.inbox_enabled &&
-          {inbox_enabled: reminders.elements.inbox_enabled.checked})
+      enabled: reminders.elements.enabled.checked, email: reminders.elements.email.value.trim()
     })});
     await loadApplications();
     showToast("Reminder settings saved.");
@@ -267,10 +264,6 @@ async function pollMorning() {
   try {
     const data = await (await jobApi("/morning")).json();
     if (token !== authToken || !queueState) return;
-    if (queueState.inbox_enabled !== data.inbox_enabled) {
-      queueState.inbox_enabled = data.inbox_enabled;
-      reminders.elements.inbox_enabled.checked = data.inbox_enabled;
-    }
     updateReminderStatus(data);
     if (!data.enabled || !data.day) return;
     document.getElementById("dailyDigest").textContent = data.digest;

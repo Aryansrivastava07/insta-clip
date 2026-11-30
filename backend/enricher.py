@@ -1,0 +1,256 @@
+"""Link extraction, Instagram embed fallback, and SSRF-safe web crawling."""
+import ipaddress
+import re
+import socket
+from html import unescape
+from html.parser import HTMLParser
+from typing import Dict, List
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+
+import requests
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.I)
+BARE_DOMAIN_RE = re.compile(
+    r"(?<![/@\w.-])((?:linktr\.ee|bit\.ly|tinyurl\.com|t\.co|github\.com|boards\.greenhouse\.io|"
+    r"job-boards\.greenhouse\.io|jobs\.lever\.co|jobs\.ashbyhq\.com|notion\.site|forms\.gle|"
+    r"docs\.google\.com)/[A-Za-z0-9_./?=&%-]+)",
+    re.I,
+)
+SKIP_HOST_SUBSTRINGS = ("instagram.com", "cdninstagram.com", "fbcdn.net", "facebook.com", "l.instagram.com")
+HIGH_SIGNAL_LINK_RE = re.compile(
+    r"(?:greenhouse\.io|lever\.co|ashbyhq\.com|workday|smartrecruiters|icims|apply|careers|jobs|github\.com|notion\.site|forms\.gle|docs\.google\.com)",
+    re.I,
+)
+
+
+class _TextExtractor(HTMLParser):
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: List[str] = []
+        self.meta_desc: List[str] = []
+        self.text_parts: List[str] = []
+        self.links: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag in ("script", "style", "noscript", "svg"):
+            self._skip_depth += 1
+            return
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            name = (attr_map.get("name") or attr_map.get("property") or "").lower()
+            if name in ("description", "og:description", "twitter:description", "og:title"):
+                content = attr_map.get("content", "").strip()
+                if content:
+                    self.meta_desc.append(content)
+        elif tag == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                abs_url = urljoin(self.base_url, href)
+                if HIGH_SIGNAL_LINK_RE.search(abs_url):
+                    self.links.append(abs_url)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        if self._skip_depth > 0:
+            return
+        cleaned = " ".join(data.split())
+        if not cleaned:
+            return
+        if self._in_title:
+            self.title_parts.append(cleaned)
+        else:
+            self.text_parts.append(cleaned)
+
+
+def is_safe_public_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip_str = info[4][0].split("%")[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+def _unwrap_instagram_redirect(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+        if parsed.hostname and parsed.hostname.lower().endswith("l.instagram.com"):
+            u = parse_qs(parsed.query).get("u", [])
+            if u:
+                return unquote(u[0])
+    except ValueError:
+        pass
+    return url
+
+
+def extract_urls(*texts: str, include_instagram: bool = False) -> List[str]:
+    found: List[str] = []
+    combined = "\n".join(t for t in texts if t)
+    for match in URL_RE.findall(combined):
+        found.append(_unwrap_instagram_redirect(match.rstrip(".,;:")))
+    for match in BARE_DOMAIN_RE.findall(combined):
+        found.append("https://" + match.rstrip(".,;:"))
+
+    deduped: List[str] = []
+    for url in found:
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            continue
+        if not host:
+            continue
+        if not include_instagram and any(host == s or host.endswith("." + s) for s in SKIP_HOST_SUBSTRINGS):
+            continue
+        if url not in deduped:
+            deduped.append(url)
+    return deduped
+
+
+def fetch_instagram_embed_context(reel_url: str) -> Dict[str, str]:
+    """Fetch public embed HTML as a fallback to capture caption, handle, and links."""
+    match = re.search(r"instagram\.com/(?:reel|reels|p)/([A-Za-z0-9_-]+)", reel_url, re.I)
+    if not match:
+        return {}
+    code = match.group(1)
+    embed_url = f"https://www.instagram.com/reel/{code}/embed/captioned/"
+    try:
+        res = requests.get(embed_url, headers={"User-Agent": USER_AGENT}, timeout=8)
+        if not res.ok or not isinstance(res.text, str):
+            return {}
+        parser = _TextExtractor(embed_url)
+        parser.feed(res.text)
+        raw_text = " ".join(parser.text_parts)
+        caption = ""
+        m = re.search(r'<div class="Caption"[^>]*>(.*?)</div>', res.text, re.S | re.I)
+        if m:
+            caption = re.sub(r"<[^>]+>", " ", m.group(1))
+            caption = " ".join(unescape(caption).split())
+        handle = ""
+        h = re.search(r"instagram\.com/([A-Za-z0-9_.]+)/\?utm_source=ig_embed", res.text)
+        if h:
+            handle = h.group(1)
+        links = extract_urls(caption, raw_text, *parser.links)
+        return {
+            "caption": caption,
+            "creator": handle,
+            "links": links,
+        }
+    except requests.RequestException:
+        return {}
+
+
+def crawl_url(url: str, max_chars: int = 2500) -> Dict[str, object]:
+    """Safely fetch a public URL and extract title, meta description, body snippet, and apply links."""
+    if not is_safe_public_url(url):
+        return {}
+    try:
+        res = requests.get(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"},
+            timeout=8,
+            allow_redirects=True,
+        )
+        if not res.ok or not isinstance(res.text, str):
+            return {}
+        final_url = res.url or url
+        if not is_safe_public_url(final_url):
+            return {}
+        ctype = (res.headers.get("content-type") or "").lower()
+        if "text" not in ctype and "html" not in ctype and "json" not in ctype:
+            return {"url": final_url, "title": final_url, "description": "", "snippet": "", "links": []}
+        body = res.text[:500_000]
+        parser = _TextExtractor(final_url)
+        parser.feed(body)
+        title = " ".join(parser.title_parts)[:240]
+        desc = " ".join(parser.meta_desc)[:500]
+        snippet = " ".join(parser.text_parts)[:max_chars]
+        nested = []
+        for link in parser.links:
+            if link not in nested and is_safe_public_url(link):
+                nested.append(link)
+        return {
+            "url": final_url,
+            "title": title,
+            "description": desc,
+            "snippet": snippet,
+            "links": nested[:5],
+        }
+    except requests.RequestException:
+        return {}
+
+
+def search_and_crawl_web(query: str, max_results: int = 3) -> List[Dict[str, object]]:
+    """Search DuckDuckGo HTML for sparse reels and crawl the top public result pages."""
+    query = (query or "").strip()
+    if len(query) < 3:
+        return []
+    try:
+        res = requests.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            headers={"User-Agent": USER_AGENT},
+            timeout=8,
+        )
+        if not res.ok or not isinstance(res.text, str):
+            return []
+        raw_links = re.findall(r'class="result__a"[^>]+href="([^"]+)"', res.text)
+        urls: List[str] = []
+        for raw in raw_links:
+            href = unescape(raw)
+            if "uddg=" in href:
+                qs = parse_qs(urlsplit(href).query).get("uddg", [])
+                href = unquote(qs[0]) if qs else href
+            if href.startswith("//"):
+                href = "https:" + href
+            if not any(s in href.lower() for s in SKIP_HOST_SUBSTRINGS) and is_safe_public_url(href):
+                if href not in urls:
+                    urls.append(href)
+            if len(urls) >= max_results:
+                break
+        crawled = []
+        for target in urls:
+            info = crawl_url(target, max_chars=1500)
+            if info:
+                crawled.append(info)
+        return crawled
+    except requests.RequestException:
+        return []

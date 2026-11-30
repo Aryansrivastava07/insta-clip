@@ -1,4 +1,3 @@
-import json
 import os
 import sys
 import tempfile
@@ -11,7 +10,6 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import applications
-import application_store
 import collector
 import database
 import main as app_main
@@ -36,18 +34,14 @@ class TelegramAndPwaTests(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        # Ensure Meta collector vars aren't leaking from environment
-        for key in ("META_IG_ACCOUNT_ID", "META_APP_SECRET", "META_VERIFY_TOKEN", "META_IG_HANDLE"):
-            if key in os.environ:
-                p = patch.dict(os.environ, {key: ""})
-                p.start()
-                self.addCleanup(p.stop)
 
         database.init_db()
         self.uid = database.db_create_user("alice", "hash")
+        self.bob = database.db_create_user("bob", "hash")
+        self.active_uid = self.uid
         app_main.app.dependency_overrides[get_current_user] = lambda: {
-            "id": self.uid,
-            "username": "alice",
+            "id": self.active_uid,
+            "username": "alice" if self.active_uid == self.uid else "bob",
             "ig_session_id": None,
             "gemini_api_key": None,
         }
@@ -69,7 +63,7 @@ class TelegramAndPwaTests(unittest.TestCase):
             headers={"X-Telegram-Bot-Api-Secret-Token": secret},
         )
 
-    def test_pwa_manifest_and_sw(self):
+    def test_pwa_manifest_sw_and_removed_insta_bot(self):
         manifest_res = self.api.get("/manifest.webmanifest")
         self.assertEqual(manifest_res.status_code, 200)
         manifest = manifest_res.json()
@@ -80,12 +74,17 @@ class TelegramAndPwaTests(unittest.TestCase):
         self.assertEqual(sw_res.status_code, 200)
         self.assertEqual(sw_res.headers.get("service-worker-allowed"), "/")
 
+        # Meta Instagram webhook and old IG sync are removed
+        self.assertEqual(self.api.get("/webhooks/instagram").status_code, 404)
+        self.assertEqual(self.api.post("/webhooks/instagram", json={}).status_code, 404)
+        self.assertEqual(self.api.post("/api/reels/sync").status_code, 410)
+
     @patch.object(collector, "send_telegram_message")
+    @patch.object(app_main, "_enrich_with_web", return_value=([], []))
     @patch.object(app_main, "generate_embedding", return_value=[0.1, 0.2])
     @patch.object(app_main, "extract_reel_metadata_and_video", return_value={"success": False, "video_path": None})
     @patch.object(applications, "load_questions", return_value=[])
-    def test_telegram_link_share_reel_and_dedup(self, _mock_q, _mock_dl, _mock_emb, mock_reply):
-        # Invalid webhook secret rejected
+    def test_telegram_link_isolation_expiry_unlink_and_dedup(self, _mock_q, _mock_dl, _mock_emb, _mock_web, mock_reply):
         self.assertEqual(self.send_tg(777, "/start", secret="wrong").status_code, 403)
 
         info = self.api.get("/api/collector").json()
@@ -106,18 +105,36 @@ class TelegramAndPwaTests(unittest.TestCase):
             self.send_tg(777, reel_msg, msg_id=11).raise_for_status()
 
         shares = self.api.get("/api/collector").json()["shares"]
-        self.assertEqual(len(shares), 2)  # 2 URLs in message 11, deduplicated on repeat delivery
-
+        self.assertEqual(len(shares), 2)
         reels = database.db_get_user_reels(self.uid)
         self.assertTrue(any(r["reel_id"] == "AbCdEf123" for r in reels))
         self.assertTrue(mock_reply.called)
 
+        # Bob cannot steal Alice's linked Telegram chat 777
+        self.active_uid = self.bob
+        bob_code = self.api.post("/api/collector/code").json()["code"]
+        self.send_tg(777, bob_code, msg_id=12).raise_for_status()
+        self.assertEqual(self.api.post("/api/collector/confirm", json={"sender": "tg:777"}).status_code, 409)
+        self.assertEqual(self.api.get("/api/collector").json()["shares"], [])
+
+        # Expiry blocks linking
+        collector.sql("UPDATE collector_links SET expires=0 WHERE user_id=$1", self.bob)
+        self.send_tg(888, bob_code, msg_id=13).raise_for_status()
+        self.assertFalse(self.api.get("/api/collector").json()["candidate"])
+        self.assertEqual(self.api.post("/api/collector/confirm", json={"sender": "tg:888"}).status_code, 409)
+
+        # Alice unlinking stops new shares from being stored
+        self.active_uid = self.uid
+        self.api.delete("/api/collector/link").raise_for_status()
+        self.send_tg(777, "https://www.instagram.com/reel/IgnoredAfterUnlink/", msg_id=14).raise_for_status()
+        self.assertEqual(len(self.api.get("/api/collector").json()["shares"]), 2)
+
+    @patch.object(app_main, "_enrich_with_web", return_value=([], []))
     @patch.object(app_main, "generate_embedding", return_value=[0.1, 0.2])
     @patch.object(app_main, "extract_reel_metadata_and_video", return_value={"success": False, "video_path": None})
     @patch.object(applications, "load_questions", return_value=[{"label": "Email", "name": "email", "type": "input_text", "required": True, "options": []}])
     @patch.object(app_main, "fetch_greenhouse_job_info", return_value={"company": "Acme", "role": "ML Intern", "location": "Remote", "how_to_apply": "https://boards.greenhouse.io/acme/jobs/999"})
-    def test_index_shared_greenhouse_and_instagram_share_redirect(self, _mock_gh, _mock_q, _mock_dl, _mock_emb):
-        # 1. Share a direct Greenhouse link via PWA / Add modal
+    def test_index_shared_greenhouse_and_instagram_share_redirect(self, _mock_gh, _mock_q, _mock_dl, _mock_emb, _mock_web):
         res = self.api.post(
             "/api/reels/index-shared",
             json={"url": "https://boards.greenhouse.io/acme/jobs/999", "title": "ML Intern at Acme"},
@@ -130,7 +147,6 @@ class TelegramAndPwaTests(unittest.TestCase):
         apps = self.api.get("/api/applications").json()
         self.assertTrue(any(lead["posting"] == "https://boards.greenhouse.io/acme/jobs/999" for lead in apps["leads"]))
 
-        # 2. Share an Instagram /share/reel/... redirect URL
         mock_resp = MagicMock()
         mock_resp.url = "https://www.instagram.com/reel/Zyx987WvU/"
         with patch.object(app_main.requests, "get", return_value=mock_resp):

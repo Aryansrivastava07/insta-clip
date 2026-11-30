@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=application-queue-2">
+  <link rel="stylesheet" href="/static/style.css?v=ui-embed-1">
 </head>
 <body class="dark-theme">
   <!-- AUTH MODAL / OVERLAY -->
@@ -59,9 +59,9 @@
           <span class="logo-icon">🎬</span>
           <span class="logo-text">InstaClip</span>
         </div>
-        <div id="igStatusBadge" class="status-pill status-disconnected" onclick="openSettingsModal()">
+        <div id="igStatusBadge" class="status-pill status-connected" onclick="document.getElementById('collector').open = true">
           <span class="status-dot"></span>
-          <span class="status-text">IG: Not Connected</span>
+          <span class="status-text">Telegram &amp; Web Share</span>
         </div>
       </div>
 
@@ -69,10 +69,6 @@
         <button class="btn btn-secondary btn-sm" onclick="openAddModal()">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
           <span>Add Reel</span>
-        </button>
-        <button id="syncBtn" class="btn btn-primary btn-sm" onclick="triggerSync()">
-          <svg id="syncIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
-          <span id="syncText">Sync Inbox</span>
         </button>
         <button class="btn btn-icon" onclick="openSettingsModal()" title="Settings">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -83,71 +79,20 @@
       </div>
     </header>
 
-    <!-- SEARCH & DISCOVERY BAR -->
+    <!-- MAIN WORKSPACE -->
     <main class="main-content">
-      <details id="collector" class="applications-panel">
-        <summary>Telegram &amp; Web Share Collection</summary>
-        <div class="application-body">
-          <div class="filter-actions">
-            <span id="collectorLoader" class="spinner hidden" aria-hidden="true"></span>
-            <p id="collectorState" role="status"></p>
-          </div>
-          <p id="collectorCode" aria-live="polite"></p>
-          <div class="filter-actions">
-            <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
-            <a id="collectorOpenTg" class="btn btn-primary btn-sm hidden" target="_blank" rel="noopener noreferrer">Open in Telegram</a>
-            <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm account</button>
-            <button id="collectorUnlink" class="btn btn-secondary btn-sm hidden">Unlink</button>
-            <button id="collectorRefresh" class="btn btn-secondary btn-sm">Refresh collection</button>
-            <button id="installPwaBtn" type="button" class="btn btn-secondary btn-sm" onclick="installPwa()">Install App (Share Sheet)</button>
-          </div>
-          <p id="pwaShareHint" class="help-text">Tip: Install InstaClip as an app on your phone so you can tap <strong>Share → InstaClip</strong> directly from Instagram Reels, or share to your linked Telegram bot.</p>
-          <div id="collectorShares"></div>
-        </div>
-      </details>
-      <details id="applications" class="applications-panel">
-        <summary>Job applications <span id="dueCount"></span></summary>
-        <div class="application-body">
-          <form id="reminderForm" class="job-filters">
-            <label class="jobs-only"><input type="checkbox" name="enabled"> Enable daily reminders</label>
-            <label class="jobs-only"><input type="checkbox" name="inbox_enabled"> Allow Instagram inbox sync</label>
-            <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
-            <button class="btn btn-primary btn-sm">Save reminders</button>
-          </form>
-          <p id="scheduleHelp"></p>
-          <button type="button" class="btn btn-secondary btn-sm" id="browserPrompt">Enable browser reminders</button>
-          <section class="reminder-status" aria-labelledby="reminderStatusTitle">
-            <h3 id="reminderStatusTitle">Reminder status</h3>
-            <dl>
-              <dt>Last successful inbox sync</dt><dd id="lastSync">Loading…</dd>
-              <dt>Last email sent</dt><dd id="lastEmail">Loading…</dd>
-            </dl>
-            <p id="deliveryState" role="status"></p>
-            <button type="button" class="btn btn-secondary btn-sm" id="testEmail" disabled>Send test email</button>
-            <p id="testEmailStatus" role="status"></p>
-          </section>
-          <details><summary>Morning digest</summary><pre id="dailyDigest"></pre></details>
-          <div class="filter-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Download pipeline</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="filedCsv">Download filed applications</button>
-            <button type="button" class="btn btn-secondary btn-sm hidden" id="publishSheet">Update Google Sheet</button>
-          </div>
-          <div id="applicationList"></div>
-          <details><summary>Set up Greenhouse autofill</summary>
-            <p>Download and unzip the extension. In Chrome or Edge extensions, enable Developer mode and choose Load unpacked. Select the unzipped folder. Download a draft from a job above, open the matching Greenhouse posting, and click the extension to fill it.</p>
-            <button type="button" class="btn btn-secondary btn-sm" id="extensionDownload">Download autofill extension</button>
-          </details>
-        </div>
-      </details>
       <section class="search-section">
-        <div class="search-box">
-          <svg class="search-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-          <input type="text" id="searchInput" aria-label="Search reels" placeholder="Search reels by keyword or topic" oninput="debounceSearch()">
-          <button id="clearSearchBtn" class="clear-btn hidden" onclick="clearSearch()">✕</button>
+        <div class="search-toolbar">
+          <div class="search-box">
+            <svg class="search-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input type="text" id="searchInput" aria-label="Search reels" placeholder="Search reels, links, transcripts, or jobs…" oninput="debounceSearch()">
+            <button id="clearSearchBtn" class="clear-btn hidden" onclick="clearSearch()">✕</button>
+          </div>
+          <label class="jobs-only-pill"><input id="jobsOnly" type="checkbox" onchange="clearTimeout(searchTimeout); loadReels()"> <span>Jobs only</span></label>
+          <button type="button" id="toggleFiltersBtn" class="btn btn-secondary btn-sm" onclick="toggleFiltersDrawer()">Filters ▾</button>
         </div>
 
-        <form id="jobFilters" class="job-filters" onsubmit="event.preventDefault(); clearTimeout(searchTimeout); loadReels()" oninput="validateDateRange(); debounceSearch()">
-          <label class="jobs-only"><input id="jobsOnly" type="checkbox"> Job reels only</label>
+        <form id="jobFilters" class="job-filters hidden" onsubmit="event.preventDefault(); clearTimeout(searchTimeout); loadReels()" oninput="validateDateRange(); debounceSearch()">
           <label>Company<input name="company" placeholder="Any company"></label>
           <label>Role<input name="role" placeholder="Any role"></label>
           <label>Location<input name="location" placeholder="Any location"></label>
@@ -160,6 +105,63 @@
             <button type="button" class="btn btn-secondary btn-sm" onclick="refreshDates(this)">Fetch missing post dates</button>
           </div>
         </form>
+
+        <div class="workspace-bars">
+          <details id="collector" class="applications-panel">
+            <summary>Telegram &amp; Share Bot</summary>
+            <div class="application-body">
+              <div class="filter-actions">
+                <span id="collectorLoader" class="spinner hidden" aria-hidden="true"></span>
+                <p id="collectorState" role="status"></p>
+              </div>
+              <p id="collectorCode" aria-live="polite"></p>
+              <div class="filter-actions">
+                <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
+                <a id="collectorOpenTg" class="btn btn-primary btn-sm hidden" target="_blank" rel="noopener noreferrer">Open in Telegram</a>
+                <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm account</button>
+                <button id="collectorUnlink" class="btn btn-secondary btn-sm hidden">Unlink</button>
+                <button id="collectorRefresh" class="btn btn-secondary btn-sm">Refresh collection</button>
+                <button id="installPwaBtn" type="button" class="btn btn-secondary btn-sm" onclick="installPwa()">Install App (Share Sheet)</button>
+              </div>
+              <p id="pwaShareHint" class="help-text">Tip: Install InstaClip as an app on your phone so you can tap <strong>Share → InstaClip</strong> directly from Instagram Reels, or share to your linked Telegram bot.</p>
+              <div id="collectorShares"></div>
+            </div>
+          </details>
+          <details id="applications" class="applications-panel">
+            <summary>Job applications <span id="dueCount"></span></summary>
+            <div class="application-body">
+              <form id="reminderForm" class="job-filters">
+                <label class="jobs-only"><input type="checkbox" name="enabled"> Enable daily reminders</label>
+                <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
+                <button class="btn btn-primary btn-sm">Save reminders</button>
+              </form>
+              <p id="scheduleHelp"></p>
+              <button type="button" class="btn btn-secondary btn-sm" id="browserPrompt">Enable browser reminders</button>
+              <section class="reminder-status" aria-labelledby="reminderStatusTitle">
+                <h3 id="reminderStatusTitle">Reminder status</h3>
+                <dl>
+                  <dt>Last successful inbox sync</dt><dd id="lastSync">Loading…</dd>
+                  <dt>Last email sent</dt><dd id="lastEmail">Loading…</dd>
+                </dl>
+                <p id="deliveryState" role="status"></p>
+                <button type="button" class="btn btn-secondary btn-sm" id="testEmail" disabled>Send test email</button>
+                <p id="testEmailStatus" role="status"></p>
+              </section>
+              <details><summary>Morning digest</summary><pre id="dailyDigest"></pre></details>
+              <div class="filter-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Download pipeline</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="filedCsv">Download filed applications</button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="publishSheet">Update Google Sheet</button>
+              </div>
+              <div id="applicationList"></div>
+              <details><summary>Set up Greenhouse autofill</summary>
+                <p>Download and unzip the extension. In Chrome or Edge extensions, enable Developer mode and choose Load unpacked. Select the unzipped folder. Download a draft from a job above, open the matching Greenhouse posting, and click the extension to fill it.</p>
+                <button type="button" class="btn btn-secondary btn-sm" id="extensionDownload">Download autofill extension</button>
+              </details>
+            </div>
+          </details>
+        </div>
+
         <!-- CATEGORY TAG PILLS -->
         <div class="tags-scroller" id="tagsContainer">
           <!-- Loaded dynamically -->
@@ -186,40 +188,38 @@
       <div id="emptyState" class="empty-state hidden">
         <div class="empty-icon">🔍</div>
         <h3>No reels found</h3>
-        <p id="emptyHint">Try clearing your filters, syncing your inbox, or adding a reel.</p>
+        <p id="emptyHint">Try clearing your filters, sharing via Telegram/PWA, or adding a reel or job link.</p>
         <button class="btn btn-primary" onclick="openAddModal()">Add Reel</button>
       </div>
     </main>
   </div>
 
-  <dialog id="reelPreview" aria-labelledby="previewTitle" onclose="document.getElementById('previewFrame').removeAttribute('src')" onclick="if(event.target === this) this.close()">
+  <dialog id="reelPreview" aria-labelledby="previewTitle" onclose="stopReelPreview()" onclick="if(event.target === this) this.close()">
     <div class="modal-header">
-      <h3 id="previewTitle">Reel preview</h3>
+      <h3 id="previewTitle">Reel player</h3>
       <button type="button" class="modal-close-btn" aria-label="Close preview" onclick="this.closest('dialog').close()">&#215;</button>
     </div>
-    <iframe id="previewFrame" title="Instagram reel player" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>
-    <div class="modal-footer"><a class="reel-link-btn" id="previewLink" target="_blank" rel="noopener noreferrer">Open on Instagram</a></div>
+    <div class="preview-stage">
+      <div id="previewLoader" class="preview-loader hidden"><div class="spinner"></div><span>Loading video…</span></div>
+      <video id="previewVideo" controls playsinline autoplay class="hidden"></video>
+      <iframe id="previewFrame" title="Instagram reel player" allow="autoplay; fullscreen; encrypted-media" allowfullscreen class="hidden"></iframe>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="previewModeBtn" class="btn btn-secondary btn-sm" onclick="switchPreviewMode()">Use IG embed</button>
+      <a class="reel-link-btn" id="previewLink" target="_blank" rel="noopener noreferrer">Open on Instagram</a>
+    </div>
   </dialog>
 
   <!-- SETTINGS MODAL -->
   <div id="settingsModal" class="modal-overlay hidden" onclick="closeModalOnBackdrop(event, 'settingsModal')">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Account & Sync Settings</h3>
+        <h3>Account Settings</h3>
         <button class="modal-close-btn" onclick="closeModal('settingsModal')">✕</button>
       </div>
       <div class="modal-body">
         <div class="settings-guide">
-          <h4>1. Connect Dummy Instagram Account</h4>
-          <p>Log in to your dummy account on <code>instagram.com</code> in your browser. Open DevTools (F12) → Application → Cookies → copy the <strong>sessionid</strong> cookie value.</p>
-          <div class="input-group">
-            <label for="igSessionInput">Dummy Account sessionid Cookie</label>
-            <input type="password" id="igSessionInput" placeholder="e.g. 6492817293%3AxN9...">
-          </div>
-        </div>
-
-        <div class="settings-guide">
-          <h4>2. Gemini API Key (Multimodal AI)</h4>
+          <h4>Gemini API Key (Multimodal AI)</h4>
           <p>Enables full video audio transcription, on-screen text reading, and smart summaries. Get a free API key at <a href="https://aistudio.google.com/app/apikey" target="_blank">Google AI Studio</a>.</p>
           <div class="input-group">
             <label for="geminiKeyInput">Google Gemini API Key</label>
@@ -268,8 +268,8 @@
   <!-- TOAST NOTIFICATION CONTAINER -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=pwa-tg-1"></script>
-  <script src="/static/applications.js?v=2"></script>
-  <script src="/static/collector.js?v=pwa-tg-1"></script>
+  <script src="/static/app.js?v=ui-embed-1"></script>
+  <script src="/static/applications.js?v=pwa-tg-2"></script>
+  <script src="/static/collector.js?v=pwa-tg-2"></script>
 </body>
 </html>

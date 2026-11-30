@@ -3,8 +3,20 @@ import math
 import re
 from typing import List, Dict, Any, Optional
 from database import db_get_user_reels, USE_PRISMA, get_sqlite_conn
+from enricher import extract_urls
 from processor import generate_embedding
 from jobs import job_for_reel
+
+
+def _attach_links(item: Dict[str, Any]) -> Dict[str, Any]:
+    item["links"] = extract_urls(
+        item.get("reel_url") or "",
+        item.get("caption") or "",
+        item.get("summary") or "",
+        item.get("transcript") or "",
+        item.get("on_screen_text") or "",
+    )
+    return item
 
 def cosine_similarity(v1: List[float], v2: List[float]) -> float:
     if not v1 or not v2 or len(v1) != len(v2):
@@ -71,7 +83,7 @@ def search_reels(
                     pass
             item.pop("embedding", None)
             item["score"] = 1.0
-            results.append(item)
+            results.append(_attach_links(item))
         return results
 
     query_terms = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 1]
@@ -136,7 +148,7 @@ def search_reels(
         item["semantic_score"] = round(sem_score, 4)
         item["keyword_score"] = round(kw_score, 4)
 
-        scored_results.append(item)
+        scored_results.append(_attach_links(item))
 
     # Sort descending by hybrid score
     scored_results.sort(key=lambda x: x["score"], reverse=True)

@@ -180,34 +180,21 @@ function updateUserStatusUI() {
   const badge = document.getElementById("igStatusBadge");
   if (!badge || !currentUser) return;
 
-  const shared = Boolean(currentUser.shared_collector);
   const telegram = Boolean(currentUser.telegram_collector);
-  const botMode = shared || telegram;
-  for (const el of [document.getElementById("syncBtn"),
-    document.getElementById("igSessionInput").closest(".settings-guide"),
-    document.querySelector("[name=inbox_enabled]").closest("label")]) {
-    el.classList.toggle("hidden", botMode);
-  }
-  badge.classList.toggle("hidden", shared && !telegram);
-  if (telegram) {
-    badge.className = "status-pill status-connected";
-    badge.querySelector(".status-text").textContent = "Telegram & Web Share";
-    badge.onclick = () => { document.getElementById("collector").open = true; };
-    document.getElementById("collector").open = true;
-    return;
-  }
-  if (shared) {
-    document.getElementById("collector").open = true;
-    return;
-  }
-  badge.onclick = openSettingsModal;
-  if (currentUser.has_ig_session) {
-    badge.className = "status-pill status-connected";
-    badge.querySelector(".status-text").textContent = "IG: Connected";
-  } else {
-    badge.className = "status-pill status-disconnected";
-    badge.querySelector(".status-text").textContent = "Share Ready (PWA)";
-  }
+  badge.className = "status-pill status-connected";
+  badge.querySelector(".status-text").textContent = telegram ? "Telegram & Web Share" : "Share Ready (PWA)";
+  badge.onclick = () => {
+    const panel = document.getElementById("collector");
+    panel.open = !panel.open;
+    if (panel.open) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+}
+
+function toggleFiltersDrawer() {
+  const form = document.getElementById("jobFilters");
+  const btn = document.getElementById("toggleFiltersBtn");
+  const isHidden = form.classList.toggle("hidden");
+  btn.textContent = isHidden ? "Filters ▾" : "Filters ▴";
 }
 
 // --- DATA FETCHING & RENDERING ---
@@ -290,12 +277,78 @@ async function refreshDates(button) {
   }
 }
 
+let activePreviewCode = "";
+let activePreviewMode = "video";
+
+function stopReelPreview() {
+  const video = document.getElementById("previewVideo");
+  const frame = document.getElementById("previewFrame");
+  const loader = document.getElementById("previewLoader");
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  video.classList.add("hidden");
+  frame.removeAttribute("src");
+  frame.classList.add("hidden");
+  loader.classList.add("hidden");
+  activePreviewCode = "";
+}
+
+function showEmbedPreview(code) {
+  activePreviewMode = "embed";
+  const video = document.getElementById("previewVideo");
+  const frame = document.getElementById("previewFrame");
+  const loader = document.getElementById("previewLoader");
+  const modeBtn = document.getElementById("previewModeBtn");
+  video.pause();
+  video.classList.add("hidden");
+  loader.classList.add("hidden");
+  frame.src = `https://www.instagram.com/reel/${encodeURIComponent(code)}/embed/captioned/`;
+  frame.classList.remove("hidden");
+  modeBtn.textContent = "Use video player";
+}
+
+function showVideoPreview(code) {
+  activePreviewMode = "video";
+  const video = document.getElementById("previewVideo");
+  const frame = document.getElementById("previewFrame");
+  const loader = document.getElementById("previewLoader");
+  const modeBtn = document.getElementById("previewModeBtn");
+  frame.removeAttribute("src");
+  frame.classList.add("hidden");
+  video.classList.add("hidden");
+  loader.classList.remove("hidden");
+  modeBtn.textContent = "Use IG embed";
+
+  video.oncanplay = () => {
+    if (activePreviewCode !== code || activePreviewMode !== "video") return;
+    loader.classList.add("hidden");
+    video.classList.remove("hidden");
+    video.play().catch(() => {});
+  };
+  video.onerror = () => {
+    if (activePreviewCode !== code || activePreviewMode !== "video") return;
+    showEmbedPreview(code);
+  };
+  video.src = `/api/reels/${encodeURIComponent(code)}/video?token=${encodeURIComponent(authToken || "")}`;
+}
+
+function switchPreviewMode() {
+  if (!activePreviewCode) return;
+  if (activePreviewMode === "video") {
+    showEmbedPreview(activePreviewCode);
+  } else {
+    showVideoPreview(activePreviewCode);
+  }
+}
+
 function openReelPreview(code) {
   if (!/^[A-Za-z0-9_-]+$/.test(code)) return;
+  activePreviewCode = code;
   const url = `https://www.instagram.com/reel/${code}/`;
-  document.getElementById("previewFrame").src = url + "embed/";
   document.getElementById("previewLink").href = url;
   document.getElementById("reelPreview").showModal();
+  showVideoPreview(code);
 }
 
 function renderJob(job) {
@@ -311,40 +364,57 @@ function renderJob(job) {
 }
 
 async function retryTranscript(button) {
+  const prev = button.textContent;
   button.disabled = true;
-  button.textContent = "Retrying…";
+  button.textContent = "Re-indexing…";
   try {
     const res = await fetch(`/api/reels/${encodeURIComponent(button.dataset.code)}/retry-transcript`, {
       method: "POST", headers: {Authorization: `Bearer ${authToken}`}
     });
     const result = await res.json();
-    if (!res.ok) throw new Error(result.detail || "Could not retry transcription.");
+    if (!res.ok) throw new Error(result.detail || "Could not re-index reel.");
     await loadReels();
     loadTags();
-    showToast("Reel analysis updated.");
+    loadApplications();
+    showToast("Reel analysis & web context updated.");
   } catch (err) {
     showToast(err.message);
   } finally {
     button.disabled = false;
-    button.textContent = "Retry transcript";
+    button.textContent = prev;
+  }
+}
+
+function formatLinkLabel(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname.replace(/^www\./, "") + (parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.slice(0, 22) : "");
+  } catch {
+    return url.slice(0, 32);
   }
 }
 
 function renderReelCard(reel) {
-  const canRetry = /^(Transcript unavailable \(|Connect your Gemini API key)/.test(reel.transcript || "");
   const transcript = (reel.transcript || "").startsWith("Transcript unavailable (AI processing error")
-    ? "Gemini could not process this reel." : reel.transcript;
+    ? "Transcript unavailable for this reel yet." : reel.transcript;
   const scorePercent = reel.score && reel.score > 0 ? Math.round(reel.score * 100) : null;
   const tagsHtml = (reel.tags || [])
     .map(t => `<span class="card-tag" data-tag="${escapeHtml(t)}" onclick="selectTag(this.dataset.tag)">#${escapeHtml(t)}</span>`)
     .join("");
+  const linksHtml = (reel.links || []).slice(0, 4)
+    .map(u => `<a class="link-chip" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(formatLinkLabel(u))}</a>`)
+    .join("");
+  const isIgReel = !String(reel.reel_id || "").startsWith("share-") && /^[A-Za-z0-9_-]+$/.test(reel.reel_id || "");
+  const rawCreator = (reel.creator_username || "creator").trim();
+  const handleValid = /^[A-Za-z0-9_.]+$/.test(rawCreator) && rawCreator !== "shared" && rawCreator !== "unknown";
+  const creatorHref = handleValid ? `https://instagram.com/${encodeURIComponent(rawCreator)}` : (reel.reel_url || "#");
 
   return `
-    <div class="reel-card" id="card-${reel.reel_id}">
+    <div class="reel-card" id="card-${escapeHtml(reel.reel_id)}">
       <div class="reel-header">
-        <a href="https://instagram.com/${escapeHtml(reel.creator_username || '')}" target="_blank" class="creator-badge">
-          <div class="creator-avatar">📷</div>
-          <span>@${escapeHtml(reel.creator_username || "creator")}</span>
+        <a href="${escapeHtml(creatorHref)}" target="_blank" rel="noopener noreferrer" class="creator-badge">
+          <div class="creator-avatar">${isIgReel ? "📷" : "🔗"}</div>
+          <span>${handleValid ? "@" + escapeHtml(rawCreator) : escapeHtml(rawCreator)}</span>
         </a>
         ${scorePercent ? `<span class="match-score-badge">${scorePercent}% Match</span>` : ''}
       </div>
@@ -352,44 +422,46 @@ function renderReelCard(reel) {
       <small class="post-date">${reel.posted_on ? "Posted " + escapeHtml(reel.posted_on) : "Post date unavailable"}</small>
       ${renderJob(reel.job)}
       <div class="reel-summary-box">
-        <strong>💡 AI Summary</strong>
+        <strong>💡 Summary & Context</strong>
         ${escapeHtml(reel.summary || "No summary available")}
       </div>
 
+      ${linksHtml ? `<div class="reel-links">${linksHtml}</div>` : ""}
+
       <!-- COLLAPSIBLE AUDIO TRANSCRIPT -->
       <div class="details-collapsible">
-        <button class="details-toggle" onclick="toggleDetails('transcript-${reel.reel_id}')">
+        <button class="details-toggle" onclick="toggleDetails('transcript-${escapeHtml(reel.reel_id)}')">
           <span>📝</span>
           <span>Spoken Dialogue / Transcript</span>
           <span>▾</span>
         </button>
-        <div id="transcript-${reel.reel_id}" class="details-content hidden">
+        <div id="transcript-${escapeHtml(reel.reel_id)}" class="details-content hidden">
           ${escapeHtml(transcript || "No dialogue detected or transcribed.")}
-          ${canRetry ? `<button class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)">Retry transcript</button>` : ""}
         </div>
       </div>
 
-      <!-- COLLAPSIBLE ON-SCREEN TEXT -->
+      <!-- COLLAPSIBLE ON-SCREEN TEXT & WEB CONTEXT -->
       <div class="details-collapsible">
-        <button class="details-toggle" onclick="toggleDetails('visual-${reel.reel_id}')">
-          <span>👁️</span>
-          <span>On-Screen Text & Notes</span>
+        <button class="details-toggle" onclick="toggleDetails('visual-${escapeHtml(reel.reel_id)}')">
+          <span>🌐</span>
+          <span>On-Screen Text & Web Context</span>
           <span>▾</span>
         </button>
-        <div id="visual-${reel.reel_id}" class="details-content hidden">
-          ${escapeHtml(reel.on_screen_text || "No on-screen text recorded.")}
+        <div id="visual-${escapeHtml(reel.reel_id)}" class="details-content hidden">
+          ${escapeHtml(reel.on_screen_text || "No on-screen text or links recorded.")}
         </div>
       </div>
 
       ${tagsHtml ? `<div class="reel-tags">${tagsHtml}</div>` : ''}
 
       <div class="reel-footer">
-        <button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">Watch reel</button>
-        <a href="${escapeHtml(reel.reel_url)}" target="_blank" class="reel-link-btn">
-          <span>Open on Instagram</span>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+        ${isIgReel ? `<button type="button" class="btn btn-primary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">▶ Watch Reel</button>` : ""}
+        <button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)" title="Re-index video, links, and web context">↻ Re-index</button>
+        <a href="${escapeHtml(reel.reel_url)}" target="_blank" rel="noopener noreferrer" class="reel-link-btn">
+          <span>${isIgReel ? "Instagram" : "Open Link"}</span>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
         </a>
-        <button class="delete-btn" onclick="deleteReel('${reel.reel_id}')" title="Delete">
+        <button class="delete-btn" onclick="deleteReel('${escapeHtml(reel.reel_id)}')" title="Delete">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
         </button>
       </div>
@@ -477,40 +549,7 @@ function clearSearch() {
   loadReels("");
 }
 
-// --- SYNC & ACTIONS ---
-
-async function triggerSync() {
-  const syncBtn = document.getElementById("syncBtn");
-  const syncIcon = document.getElementById("syncIcon");
-  const syncText = document.getElementById("syncText");
-
-  syncBtn.disabled = true;
-  syncIcon.style.animation = "spin 1s linear infinite";
-  syncText.textContent = "Syncing...";
-
-  try {
-    const res = await fetch("/api/reels/sync", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${authToken}` }
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Sync failed");
-
-    const summary = `${data.new_indexed} new reels indexed (${data.already_indexed} already up to date).`;
-    loadApplications();
-    showToast(data.unavailable_chats
-      ? `${summary} Instagram could not load the full history for ${data.unavailable_chats} chat(s).`
-      : `Sync complete! ${summary}`);
-    loadTags();
-    loadReels(document.getElementById("searchInput").value.trim());
-  } catch (err) {
-    showToast("Sync Error: " + err.message);
-  } finally {
-    syncBtn.disabled = false;
-    syncIcon.style.animation = "none";
-    syncText.textContent = "Sync Inbox";
-  }
-}
+// --- ACTIONS ---
 
 async function submitManualReel() {
   const input = document.getElementById("manualReelUrl");
@@ -607,12 +646,10 @@ function closeModalOnBackdrop(event, modalId) {
 }
 
 async function saveSettings() {
-  const igSession = document.getElementById("igSessionInput").value.trim();
   const geminiKey = document.getElementById("geminiKeyInput").value.trim();
   const msgBox = document.getElementById("settingsMsg");
 
   const payload = {};
-  if (igSession) payload.ig_session_id = igSession;
   if (geminiKey) payload.gemini_api_key = geminiKey;
 
   try {

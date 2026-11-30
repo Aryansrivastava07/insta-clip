@@ -499,7 +499,7 @@ def tick(user, now, sync, task=None):
     day = now.date()
     night = day if now.hour >= 23 else day - timedelta(days=1)
     def nightly():
-        if (os.getenv("META_IG_ACCOUNT_ID") or os.getenv("TELEGRAM_BOT_TOKEN")
+        if (os.getenv("TELEGRAM_BOT_TOKEN")
                 or os.getenv("COLLECTOR_ONLY") == "true" or not read(uid)[1].get("inbox_enabled")):
             prepare(uid)
             return

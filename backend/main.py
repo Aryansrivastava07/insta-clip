@@ -28,18 +28,25 @@ from database import (
 )
 from auth import (
     hash_password, verify_password, create_access_token,
-    get_current_user, UserRegisterReq, UserLoginReq, UserSettingsReq
+    decode_user_token, get_current_user, security,
+    UserRegisterReq, UserLoginReq, UserSettingsReq
 )
-from ig_sync import fetch_inbox_reels, extract_shortcode_from_url, InstagramAccessRestricted
-from application_store import read as read_workspace, modify as modify_workspace
+from fastapi.security import HTTPAuthorizationCredentials
+from ig_sync import extract_shortcode_from_url
+from application_store import read as read_workspace
 from processor import (
     extract_reel_metadata_and_video,
     analyze_reel_with_gemini,
-    generate_embedding, post_date
+    generate_embedding,
+    post_date,
+    cache_stream_video,
+    get_or_download_stream_video,
+    _enrich_with_web,
+    _format_crawled_context,
 )
 from search import search_reels
 from jobs import clean_job, job_for_reel
-from applications import GH, router as applications_router, start_worker, record_sync, prepare
+from applications import GH, router as applications_router, start_worker, prepare
 
 # Initialize database schema / connect to Prisma
 init_db()
@@ -122,11 +129,8 @@ def get_me(user: dict = Depends(get_current_user)):
     return {
         "id": user["id"],
         "username": user["username"],
-        "shared_collector": bool(os.getenv("META_IG_ACCOUNT_ID")),
         "telegram_collector": bool(os.getenv("TELEGRAM_BOT_TOKEN")),
-        "has_ig_session": bool(user.get("ig_session_id")),
         "has_gemini_key": bool(user.get("gemini_api_key")),
-        "ig_session_preview": user["ig_session_id"][:10] + "..." if user.get("ig_session_id") else "",
         "gemini_api_key_preview": user["gemini_api_key"][:8] + "..." if user.get("gemini_api_key") else "",
     }
 
@@ -246,13 +250,21 @@ def index_shared_content(
             elif gh_job and not ai_data.get("job"):
                 ai_data["job"] = gh_job
         else:
-            job_guess = gh_job or job_for_reel({"caption": combined}) or (
-                {"how_to_apply": clean_url, "role": raw_title or "Shared job link"} if clean_url else None
+            urls, pages = _enrich_with_web(combined, "shared", [], need_web_search=not clean_url and len(combined) < 120)
+            web_notes = _format_crawled_context(pages, urls)
+            job_guess = gh_job or job_for_reel({"caption": combined, "on_screen_text": web_notes}) or (
+                {"how_to_apply": clean_url, "role": (pages[0].get("title") if pages else raw_title) or "Shared job link"}
+                if clean_url else None
+            )
+            summary_text = (
+                f"{gh_job.get('role', '')} at {gh_job.get('company', '')}".strip(" at")
+                if gh_job
+                else ((pages[0].get("description") or pages[0].get("title"))[:250] if pages else combined[:250])
             )
             ai_data = {
-                "summary": (f"{gh_job.get('role', '')} at {gh_job.get('company', '')}".strip(" at") if gh_job else combined[:250]),
+                "summary": summary_text,
                 "transcript": "",
-                "on_screen_text": combined[:1000],
+                "on_screen_text": web_notes or combined[:1000],
                 "tags": ["shared", "job"] if job_guess else ["shared"],
             }
             if job_guess:
@@ -311,16 +323,18 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
     caption = reel_info.get("caption") or ""
     thumbnail = reel_info.get("thumbnail_url")
 
-    # Step 1: Download media & metadata via yt-dlp
+    # Step 1: Download media & metadata via yt-dlp (+ embed fallback)
     meta = extract_reel_metadata_and_video(reel_url, session_id=session_id)
     if meta.get("description"):
         caption = meta["description"]
-    if meta.get("uploader") and creator == "unknown":
+    if meta.get("uploader") and (creator == "unknown" or " " in creator):
         creator = meta["uploader"]
     if meta.get("thumbnail") and not thumbnail:
         thumbnail = meta["thumbnail"]
+    if meta.get("video_path"):
+        cache_stream_video(reel_id, meta.get("video_path"))
 
-    # Step 2: AI Deep Analysis (multimodal or text-based)
+    # Step 2: AI Deep Analysis + Link/Web Crawl Enrichment
     if gemini_key or os.environ.get("GEMINI_API_KEY"):
         ai_data = analyze_reel_with_gemini(
             gemini_api_key=gemini_key,
@@ -330,12 +344,22 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
             video_path=meta.get("video_path")
         )
     else:
+        urls, pages = _enrich_with_web(caption, creator, [], need_web_search=len((caption or "").strip()) < 140)
+        web_notes = _format_crawled_context(pages, urls)
+        summary_parts = [caption[:240]] if caption else [f"Instagram Reel from @{creator}"]
+        if pages and pages[0].get("description"):
+            summary_parts.append(pages[0]["description"][:220])
+        elif pages and pages[0].get("title"):
+            summary_parts.append(pages[0]["title"][:160])
         ai_data = {
-            "summary": caption[:250] if caption else f"Instagram Reel from @{creator}",
+            "summary": " — ".join(p for p in summary_parts if p),
             "transcript": "Connect your Gemini API key in Settings for automatic speech-to-text transcription.",
-            "on_screen_text": "Connect your Gemini API key in Settings to extract text, ingredients, and notes.",
-            "tags": ["reel", "instagram", creator.lower()]
+            "on_screen_text": web_notes or "Add your Gemini API key in Settings to extract on-screen text and notes.",
+            "tags": ["reel", "instagram", creator.lower()],
         }
+        job_guess = job_for_reel({"caption": caption, "on_screen_text": web_notes})
+        if job_guess:
+            ai_data["job"] = job_guess
 
     if retry_transcript and ai_data["transcript"].startswith("Transcript unavailable ("):
         raise HTTPException(status_code=502, detail=ai_data["transcript"])
@@ -363,55 +387,7 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
 
 @app.post("/api/reels/sync")
 def sync_inbox(user: dict = Depends(get_current_user)):
-    if os.getenv("META_IG_ACCOUNT_ID"):
-        raise HTTPException(423, "This deployment uses the shared Instagram collection.")
-    if not read_workspace(user["id"])[1].get("inbox_enabled"):
-        raise HTTPException(423, "Instagram inbox sync is paused. Review the account before enabling sync in Job applications.")
-    session_id = user.get("ig_session_id")
-    if not session_id:
-        raise HTTPException(
-            status_code=400,
-            detail="No Instagram session ID configured. Please add your dummy account's sessionid in Settings."
-        )
-
-    try:
-        inbox = fetch_inbox_reels(session_id)
-    except InstagramAccessRestricted as exc:
-        note = f"{exc} Inbox sync paused. Review your account in the Instagram app."
-        modify_workspace(user["id"], lambda s: s.update(inbox_enabled=False, sync_note=note))
-        raise HTTPException(423, note) from None
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    existing_ids = db_get_existing_reel_ids(user["id"])
-    new_indexed = 0
-    skipped = 0
-
-    for item in inbox.reels:
-        if item["reel_id"] in existing_ids:
-            posted = post_date(item.get("taken_at"))
-            if posted:
-                db_save_post_date(user["id"], item["reel_id"], posted)
-            skipped += 1
-            continue
-        success = process_and_save_reel(
-            user_id=user["id"],
-            reel_info=item,
-            gemini_key=user.get("gemini_api_key"),
-            session_id=session_id
-        )
-        if success:
-            new_indexed += 1
-
-    if not inbox.unavailable_chats and new_indexed + skipped == len(inbox.reels):
-        record_sync(user["id"])
-    return {
-        "status": "success",
-        "total_found_in_inbox": len(inbox.reels),
-        "unavailable_chats": inbox.unavailable_chats,
-        "new_indexed": new_indexed,
-        "already_indexed": skipped
-    }
+    raise HTTPException(410, "Instagram inbox bot sync has been removed. Share Reels via Telegram or the PWA Share Sheet.")
 
 @app.post("/api/reels/index-manual")
 def index_manual(req: ManualIndexReq, user: dict = Depends(get_current_user)):
@@ -462,16 +438,37 @@ def index_shared(req: SharedIndexReq, user: dict = Depends(get_current_user)):
         ),
     }
 
+@app.get("/api/reels/{reel_id}/video")
+def stream_reel_video(
+    reel_id: str,
+    token: Optional[str] = Query(None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+):
+    raw_token = credentials.credentials if credentials else token
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    user = decode_user_token(raw_token)
+    reel = next((r for r in db_get_user_reels(user["id"]) if r["reel_id"] == reel_id), None)
+    if reel is None:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    video_file = get_or_download_stream_video(reel_id, reel["reel_url"], session_id=user.get("ig_session_id"))
+    if not video_file or not video_file.exists():
+        raise HTTPException(status_code=404, detail="Video stream unavailable")
+    return FileResponse(video_file, media_type="video/mp4")
+
+
 @app.post("/api/reels/{reel_id}/retry-transcript")
 def retry_transcript(reel_id: str, user: dict = Depends(get_current_user)):
     reel = next((r for r in db_get_user_reels(user["id"]) if r["reel_id"] == reel_id), None)
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-    if not (user.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY")):
-        raise HTTPException(status_code=400, detail="Add your Gemini API key in Settings to retry.")
     if not process_and_save_reel(user["id"], reel, user.get("gemini_api_key"), user.get("ig_session_id"),
-                                 retry_transcript=True):
+                                 retry_transcript=bool(user.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"))):
         raise HTTPException(status_code=500, detail="Could not save the transcript.")
+    try:
+        prepare(user["id"])
+    except Exception:
+        pass
     return {"status": "success"}
 
 

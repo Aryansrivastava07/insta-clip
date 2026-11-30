@@ -702,7 +702,36 @@ body {
 }
 #reelPreview::backdrop { background: rgba(0, 0, 0, .75); }
 #previewFrame { display: block; width: 100%; height: min(68dvh, 680px); border: 0; background: white; }
-.applications-panel { background: var(--bg-secondary); border: 1px solid var(--border-color); border-radius: 12px; margin-bottom: 18px; padding: 16px; }
+.preview-stage { position: relative; background: #000; display: flex; align-items: center; justify-content: center; min-height: 280px; }
+#previewVideo { display: block; width: 100%; max-height: min(68dvh, 680px); background: #000; }
+.preview-loader { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 48px 20px; color: var(--text-muted); font-size: 13px; }
+.search-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.search-toolbar .search-box { flex: 1 1 280px; }
+.jobs-only-pill {
+  display: inline-flex; align-items: center; gap: 7px; padding: 9px 13px;
+  border-radius: 12px; background: var(--bg-secondary); border: 1px solid var(--border-color);
+  font-size: 13px; font-weight: 600; color: var(--text-main); cursor: pointer; white-space: nowrap;
+}
+.jobs-only-pill:has(input:checked) { border-color: var(--accent-primary); background: rgba(59, 130, 246, 0.12); color: #93c5fd; }
+.workspace-bars {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px; margin-top: 12px; align-items: start;
+}
+.workspace-bars .applications-panel { margin-bottom: 0; padding: 11px 14px; }
+.workspace-bars .applications-panel summary { font-size: 13.5px; }
+.applications-panel { background: var(--bg-secondary); border: 1px solid var(--border-color); border-radius: 12px; margin-bottom: 14px; padding: 14px; }
+.reel-links { display: flex; flex-wrap: wrap; gap: 6px; }
+.link-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 999px;
+  background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.25);
+  color: #93c5fd; font-size: 12px; text-decoration: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.link-chip:hover { background: rgba(59, 130, 246, 0.2); border-color: var(--accent-primary); }
+.input-group textarea {
+  width: 100%; background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 10px;
+  padding: 10px 12px; color: var(--text-main); font: inherit; font-size: 14px; resize: vertical;
+}
+.input-group textarea:focus { outline: none; border-color: var(--border-focus); }
 .applications-panel summary { cursor: pointer; font-weight: 650; }
 #dueCount { color: var(--text-muted); font-weight: 400; margin-left: 10px; }
 .application-body, #applicationList > details { display: grid; gap: 12px; padding-top: 12px; }
