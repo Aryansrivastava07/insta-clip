@@ -395,6 +395,33 @@ function formatLinkLabel(url) {
   }
 }
 
+async function readReelFile(input) {
+  const file = input.files[0];
+  if (!file) return;
+  if (file.size > 64 * 1024 * 1024) {
+    input.value = "";
+    return showToast("Choose an MP4 smaller than 64 MiB.");
+  }
+  const button = input.previousElementSibling;
+  button.disabled = true;
+  button.textContent = "Reading video…";
+  try {
+    const res = await fetch("/api/reels/" + encodeURIComponent(input.dataset.code) + "/media-text", {
+      method: "POST", headers: {Authorization: "Bearer " + authToken, "Content-Type": "video/mp4"}, body: file
+    });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.detail || "Video extraction failed.");
+    await loadReels();
+    loadApplications();
+    showToast(result.updated.length ? "Updated " + result.updated.map(k => k.replaceAll("_", " ")).join(" and ") : "Kept the existing text.");
+  } catch (err) { showToast(err.message); }
+  finally {
+    input.value = "";
+    button.disabled = false;
+    button.textContent = "Read original MP4";
+  }
+}
+
 function renderReelCard(reel) {
   const transcript = (reel.transcript || "").startsWith("Transcript unavailable (AI processing error")
     ? "Transcript unavailable for this reel yet." : reel.transcript;
@@ -406,6 +433,12 @@ function renderReelCard(reel) {
     .map(u => `<a class="link-chip" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(formatLinkLabel(u))}</a>`)
     .join("");
   const isIgReel = !String(reel.reel_id || "").startsWith("share-") && /^[A-Za-z0-9_-]+$/.test(reel.reel_id || "");
+  const missingMedia = isIgReel && (
+    !reel.transcript ||
+    /^(Transcript unavailable|Connect your Gemini)/i.test(reel.transcript) ||
+    !reel.on_screen_text ||
+    /^(On-screen text unavailable|Add your Gemini)/i.test(reel.on_screen_text)
+  );
   const rawCreator = (reel.creator_username || "creator").trim();
   const handleValid = /^[A-Za-z0-9_.]+$/.test(rawCreator) && rawCreator !== "shared" && rawCreator !== "unknown";
   const creatorHref = handleValid ? `https://instagram.com/${encodeURIComponent(rawCreator)}` : (reel.reel_url || "#");
@@ -457,7 +490,8 @@ function renderReelCard(reel) {
 
       <div class="reel-footer">
         ${isIgReel ? `<button type="button" class="btn btn-primary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">▶ Watch Reel</button>` : ""}
-        <button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)" title="Re-index video, links, and web context">↻ Re-index</button>
+        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)" title="Re-index video, links, and web context">↻ Re-index</button>` : ""}
+        ${missingMedia ? `<button type="button" class="btn btn-secondary btn-sm" onclick="this.nextElementSibling.click()" title="Upload a downloaded MP4 to extract speech and screen text locally">Read original MP4</button><input type="file" accept="video/mp4" class="hidden" data-code="${escapeHtml(reel.reel_id)}" onchange="readReelFile(this)">` : ""}
         <a href="${escapeHtml(reel.reel_url)}" target="_blank" rel="noopener noreferrer" class="reel-link-btn">
           <span>${isIgReel ? "Instagram" : "Open Link"}</span>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>

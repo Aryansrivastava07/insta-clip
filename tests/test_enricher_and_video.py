@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ import auth
 import database
 import enricher
 import main as app_main
+import media_text
 import processor
 import search
 
@@ -115,3 +117,54 @@ class EnricherAndVideoTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.headers.get("content-type"), "video/mp4")
         self.assertTrue(res.content.startswith(b"\x00\x00\x00\x18ftypmp42"))
+
+    def test_extract_missing_isolates_engine_failures(self):
+        with patch.object(media_text, "_speech", return_value="Hello founders"), \
+             patch.object(media_text, "_screen", side_effect=RuntimeError("no tessdata")):
+            out = media_text.extract_missing(Path("dummy.mp4"), speech=True, screen=True)
+        self.assertEqual(out, {"transcript": "Hello founders"})
+
+    def test_retry_transcript_and_mp4_upload_recovery(self):
+        database.db_save_reel(
+            self.uid,
+            "Retry123",
+            "https://www.instagram.com/reel/Retry123/",
+            "creator",
+            "Apply for Python role",
+            "Hiring Python dev",
+            "Transcript unavailable (AI processing error: 404 NOT_FOUND).",
+            "On-screen text unavailable",
+            "[]",
+            None,
+            "[]",
+        )
+        # Cached MP4 allows retry-transcript to recover speech + OCR without Gemini key
+        cached = self.tmp_dir / "temp_media" / "stream_Retry123.mp4"
+        cached.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+
+        headers = {"Authorization": f"Bearer {self.token}"}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
+             patch.object(app_main, "_enrich_with_web", return_value=([], [])), \
+             patch.object(app_main, "extract_missing", return_value={"transcript": "Spoken audio text", "on_screen_text": "Apply by Friday"}):
+            res = self.api.post("/api/reels/Retry123/retry-transcript", headers=headers)
+        self.assertEqual(res.status_code, 200)
+        saved = next(r for r in database.db_get_user_reels(self.uid) if r["reel_id"] == "Retry123")
+        self.assertEqual(saved["transcript"], "Spoken audio text")
+        self.assertIn("Apply by Friday", saved["on_screen_text"])
+
+        # Non-MP4 upload is rejected
+        bad = self.api.post("/api/reels/Retry123/media-text", headers=headers, content=b"not-an-mp4")
+        self.assertEqual(bad.status_code, 422)
+
+        # Valid MP4 upload updates only recovered fields and preserves existing usable transcript
+        with patch.object(app_main, "extract_missing", return_value={"transcript": "No speech detected.", "on_screen_text": "Slide title: Backend Intern"}):
+            ok = self.api.post(
+                "/api/reels/Retry123/media-text",
+                headers=headers,
+                content=b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+            )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json()["updated"], ["on_screen_text"])
+        saved2 = next(r for r in database.db_get_user_reels(self.uid) if r["reel_id"] == "Retry123")
+        self.assertEqual(saved2["transcript"], "Spoken audio text")
+        self.assertEqual(saved2["on_screen_text"], "Slide title: Backend Intern")

@@ -1,3 +1,7 @@
+import tempfile
+from contextlib import ExitStack
+from starlette.concurrency import run_in_threadpool
+from media_text import extract_missing
 import hashlib
 import os
 import json
@@ -7,7 +11,7 @@ from pathlib import Path
 from datetime import date
 from typing import Optional, List
 import requests
-from fastapi import FastAPI, Depends, HTTPException, Query, BackgroundTasks
+from fastapi import FastAPI, Depends, HTTPException, Query, BackgroundTasks, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +24,7 @@ from database import (
     db_get_user_by_username,
     db_update_user_settings,
     db_save_reel,
+    db_update_media_text,
     db_get_existing_reel_ids,
     db_get_user_reels,
     db_save_post_date,
@@ -40,6 +45,7 @@ from processor import (
     generate_embedding,
     post_date,
     cache_stream_video,
+    cached_video,
     get_or_download_stream_video,
     _enrich_with_web,
     _format_crawled_context,
@@ -315,6 +321,12 @@ def index_shared_content(
 
 set_share_processor(index_shared_content)
 
+def usable_text(value):
+    return bool(value and value.strip() and not value.lstrip().casefold().startswith(
+        ("transcript unavailable", "on-screen text unavailable", "connect your gemini", "add your gemini",
+         "links:", "related web context:")))
+
+
 def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[str], session_id: Optional[str], retry_transcript: bool = False) -> bool:
     """Helper to analyze media and insert reel into the database."""
     reel_id = reel_info["reel_id"]
@@ -324,7 +336,10 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
     thumbnail = reel_info.get("thumbnail_url")
 
     # Step 1: Download media & metadata via yt-dlp (+ embed fallback)
-    meta = extract_reel_metadata_and_video(reel_url, session_id=session_id)
+    cached = cached_video(reel_id)
+    meta = {} if cached and retry_transcript else extract_reel_metadata_and_video(reel_url, session_id=session_id)
+    fresh_video = meta.get("video_path")
+    video = fresh_video or cached
     if meta.get("description"):
         caption = meta["description"]
     if meta.get("uploader") and (creator == "unknown" or " " in creator):
@@ -334,35 +349,87 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
     if meta.get("video_path"):
         cache_stream_video(reel_id, meta.get("video_path"))
 
-    # Step 2: AI Deep Analysis + Link/Web Crawl Enrichment
-    if gemini_key or os.environ.get("GEMINI_API_KEY"):
-        ai_data = analyze_reel_with_gemini(
-            gemini_api_key=gemini_key,
-            reel_url=reel_url,
-            caption=caption,
-            creator=creator,
-            video_path=meta.get("video_path")
-        )
-    else:
-        urls, pages = _enrich_with_web(caption, creator, [], need_web_search=len((caption or "").strip()) < 140)
-        web_notes = _format_crawled_context(pages, urls)
-        summary_parts = [caption[:240]] if caption else [f"Instagram Reel from @{creator}"]
-        if pages and pages[0].get("description"):
-            summary_parts.append(pages[0]["description"][:220])
-        elif pages and pages[0].get("title"):
-            summary_parts.append(pages[0]["title"][:160])
-        ai_data = {
-            "summary": " — ".join(p for p in summary_parts if p),
-            "transcript": "Connect your Gemini API key in Settings for automatic speech-to-text transcription.",
-            "on_screen_text": web_notes or "Add your Gemini API key in Settings to extract on-screen text and notes.",
-            "tags": ["reel", "instagram", creator.lower()],
-        }
-        job_guess = job_for_reel({"caption": caption, "on_screen_text": web_notes})
-        if job_guess:
-            ai_data["job"] = job_guess
+    with ExitStack() as cleanup:
+        if fresh_video:
+            cleanup.callback(Path(fresh_video).unlink, missing_ok=True)
+        # Step 2: AI Deep Analysis + Link/Web Crawl Enrichment
+        if gemini_key or os.environ.get("GEMINI_API_KEY"):
+            ai_data = analyze_reel_with_gemini(
+                gemini_api_key=gemini_key,
+                reel_url=reel_url,
+                caption=caption,
+                creator=creator,
+                video_path=video
+            )
+        else:
+            urls, pages = _enrich_with_web(caption, creator, [], need_web_search=len((caption or "").strip()) < 140)
+            web_notes = _format_crawled_context(pages, urls)
+            summary_parts = [caption[:240]] if caption else [f"Instagram Reel from @{creator}"]
+            if pages and pages[0].get("description"):
+                summary_parts.append(pages[0]["description"][:220])
+            elif pages and pages[0].get("title"):
+                summary_parts.append(pages[0]["title"][:160])
+            ai_data = {
+                "summary": " — ".join(p for p in summary_parts if p),
+                "transcript": "Connect your Gemini API key in Settings for automatic speech-to-text transcription.",
+                "on_screen_text": web_notes or "Add your Gemini API key in Settings to extract on-screen text and notes.",
+                "tags": ["reel", "instagram", creator.lower()],
+            }
+            job_guess = job_for_reel({"caption": caption, "on_screen_text": web_notes})
+            if job_guess:
+                ai_data["job"] = job_guess
 
-    if retry_transcript and ai_data["transcript"].startswith("Transcript unavailable ("):
-        raise HTTPException(status_code=502, detail=ai_data["transcript"])
+        notes = ai_data.pop("web_notes", "") or ""
+        video_analyzed = bool(ai_data.pop("video_analyzed", False))
+        ai_fallback = bool(ai_data.pop("_fallback", False))
+        if not (gemini_key or os.environ.get("GEMINI_API_KEY")):
+            notes = web_notes
+            ai_data["transcript"] = ai_data["on_screen_text"] = ""
+        elif not video:
+            ai_data["on_screen_text"] = ""
+        speech_missing = not usable_text(ai_data["transcript"])
+        screen_missing = not usable_text(ai_data["on_screen_text"])
+        recovered = extract_missing(video, speech=speech_missing, screen=screen_missing) if video and (speech_missing or screen_missing) else {}
+        ai_data.update(recovered)
+        if video_analyzed and not ai_fallback:
+            if not usable_text(ai_data["transcript"]):
+                ai_data["transcript"] = "No spoken dialogue detected."
+            if not usable_text(ai_data["on_screen_text"]):
+                ai_data["on_screen_text"] = "No readable on-screen text detected."
+        if retry_transcript and not any(usable_text(ai_data[k]) for k in ("transcript", "on_screen_text")):
+            raise HTTPException(422, "Could not read the saved video. Attach the original MP4 to extract speech and screen text." if not video else
+                                "Speech and screen extraction failed. Check the server media tools or attach another copy.")
+        for field in ("transcript", "on_screen_text"):
+            old = reel_info.get(field)
+            if usable_text(old) and (not usable_text(ai_data[field]) or ai_data[field].startswith(("No audible", "No audio track", "No readable", "No speech detected", "No spoken dialogue"))):
+                ai_data[field] = old
+            elif not usable_text(ai_data[field]):
+                name = "Transcript" if field == "transcript" else "On-screen text"
+                ai_data[field] = name + (" unavailable (video download failed)." if not video else " unavailable (media extraction failed).")
+        if notes and notes not in ai_data["on_screen_text"]:
+            ai_data["on_screen_text"] += "\n\nRelated web context:\n" + notes
+
+    if retry_transcript:
+        if (gemini_key or os.environ.get("GEMINI_API_KEY")) and not ai_fallback:
+            full_text = f"{creator} {caption} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
+            emb = generate_embedding(json.dumps(ai_data.get("job") or {}, ensure_ascii=False) + " " + full_text, gemini_key)
+            return db_save_reel(
+                user_id=user_id,
+                reel_id=reel_id,
+                reel_url=reel_url,
+                creator_username=creator,
+                caption=caption,
+                summary=ai_data["summary"],
+                transcript=ai_data["transcript"],
+                on_screen_text=ai_data["on_screen_text"],
+                tags=json.dumps(ai_data["tags"]),
+                thumbnail_url=thumbnail,
+                embedding=json.dumps(emb),
+                posted_on=meta.get("posted_on") or post_date(reel_info.get("taken_at")),
+                job_data=json.dumps(clean_job(ai_data["job"])) if "job" in ai_data else None,
+            )
+        return db_update_media_text(user_id, reel_id, {k: ai_data[k] for k in ("transcript", "on_screen_text")
+                                                     if usable_text(ai_data[k])})
 
     # Step 3: Embeddings
     full_text = f"{creator} {caption} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
@@ -462,14 +529,48 @@ def retry_transcript(reel_id: str, user: dict = Depends(get_current_user)):
     reel = next((r for r in db_get_user_reels(user["id"]) if r["reel_id"] == reel_id), None)
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
+    if not extract_shortcode_from_url(reel["reel_url"]):
+        raise HTTPException(422, "This saved link has no Instagram reel to transcribe.")
     if not process_and_save_reel(user["id"], reel, user.get("gemini_api_key"), user.get("ig_session_id"),
-                                 retry_transcript=bool(user.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY"))):
+                                 retry_transcript=True):
         raise HTTPException(status_code=500, detail="Could not save the transcript.")
-    try:
-        prepare(user["id"])
-    except Exception:
-        pass
     return {"status": "success"}
+
+
+@app.post("/api/reels/{reel_id}/media-text")
+async def recover_from_mp4(reel_id: str, request: Request, user: dict = Depends(get_current_user)):
+    reels = await run_in_threadpool(db_get_user_reels, user["id"])
+    reel = next((r for r in reels if r["reel_id"] == reel_id), None)
+    if not reel:
+        raise HTTPException(404, "Reel not found")
+    if not extract_shortcode_from_url(reel["reel_url"]):
+        raise HTTPException(422, "Choose a saved Instagram reel.")
+    with tempfile.TemporaryDirectory(prefix="instaclip-upload-") as folder:
+        path = Path(folder) / "source.mp4"
+        size = 0
+        with path.open("wb") as out:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > 64 * 1024 * 1024:
+                    raise HTTPException(413, "Choose an MP4 smaller than 64 MiB.")
+                out.write(chunk)
+        with path.open("rb") as src:
+            if src.read(12)[4:8] != b"ftyp":
+                raise HTTPException(422, "Choose an MP4 video.")
+        # Uploaded media stays local and is deleted when this request finishes.
+        fields = await run_in_threadpool(extract_missing, path)
+        if not fields:
+            raise HTTPException(422, "Could not extract speech or text from this MP4.")
+        for field in list(fields):
+            if usable_text(reel.get(field)) and fields[field].startswith(("No audio track", "No audible", "No readable", "No speech detected")):
+                del fields[field]
+        if fields and not await run_in_threadpool(db_update_media_text, user["id"], reel_id, fields):
+            raise HTTPException(404, "Reel no longer available.")
+        try:
+            await run_in_threadpool(prepare, user["id"])
+        except Exception:
+            pass
+        return {"updated": list(fields)}
 
 
 @app.post("/api/reels/refresh-dates")

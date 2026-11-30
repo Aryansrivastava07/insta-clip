@@ -303,6 +303,23 @@ def db_save_reel(
         finally:
             conn.close()
 
+def db_update_media_text(user_id, reel_id, fields):
+    """Only update recovered media fields on an existing, owned reel."""
+    changes = {k: fields[k] for k in ("transcript", "on_screen_text") if fields.get(k)}
+    if not changes:
+        return False
+    if USE_PRISMA:
+        return bool(get_prisma().reel.update_many(where={"user_id": user_id, "reel_id": reel_id}, data=changes))
+    conn = get_sqlite_conn()
+    try:
+        with conn:
+            columns = ", ".join(f"{name}=?" for name in changes)
+            return bool(conn.execute(f"UPDATE reels SET {columns} WHERE user_id=? AND reel_id=?",
+                                     (*changes.values(), user_id, reel_id)).rowcount)
+    finally:
+        conn.close()
+
+
 def db_get_user_reels(user_id: int, tag_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     if USE_PRISMA:
         db = get_prisma()

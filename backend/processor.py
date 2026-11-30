@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import time
+from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -70,6 +71,14 @@ def cache_stream_video(reel_id: str, video_path: Optional[str]) -> Optional[Path
         return None
 
 
+def cached_video(reel_id):
+    if re.fullmatch(r"[A-Za-z0-9_-]+", reel_id):
+        path = TEMP_DIR / f"stream_{reel_id}.mp4"
+        if path.is_file() and path.stat().st_size:
+            return path
+    return None
+
+
 def get_or_download_stream_video(reel_id: str, reel_url: str, session_id: Optional[str] = None) -> Optional[Path]:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", reel_id):
         return None
@@ -93,11 +102,12 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
     Attempts to download reel media and metadata via yt-dlp, falling back to
     Instagram embed HTML if yt-dlp cannot fetch caption or creator details.
     """
-    timestamp = int(time.time() * 1000)
+    timestamp = uuid4().hex
     out_template = str(TEMP_DIR / f"reel_{timestamp}.%(ext)s")
 
     ydl_opts = {
-        "format": "mp4/best[ext=mp4]/best",
+        "format": ("bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" if shutil.which("ffmpeg") else "best[ext=mp4]/best"),
+        "merge_output_format": "mp4",
         "outtmpl": out_template,
         "quiet": True,
         "no_warnings": True,
@@ -130,7 +140,7 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
                 return {"posted_on": posted_on}
             video_file = ydl.prepare_filename(info)
             if not os.path.exists(video_file):
-                candidates = list(TEMP_DIR.glob(f"reel_{timestamp}.*"))
+                candidates = [p for p in TEMP_DIR.glob(f"reel_{timestamp}.*") if p.suffix in {".mp4", ".mov", ".webm", ".mkv"}]
                 video_file = str(candidates[0]) if candidates else None
 
             result.update({
@@ -180,6 +190,16 @@ def _generate_with_model_fallback(client: genai.Client, contents: list) -> str:
             if "not_found" in msg or "404" in msg or "not found" in msg:
                 continue
             raise
+    # Deployments and keys may have access to different Flash model generations.
+    try:
+        available = [m.name for m in client.models.list()
+                     if re.fullmatch(r"models/gemini-[\d.]+-flash(?:-latest)?", m.name or "")
+                     and "generateContent" in (m.supported_actions or [])
+                     and m.name.removeprefix("models/") not in models]
+        if available:
+            return client.models.generate_content(model=sorted(available, reverse=True)[0], contents=contents).text
+    except Exception:
+        pass
     raise last_err
 
 
@@ -270,18 +290,23 @@ Return a valid JSON object strictly matching this schema:
   "job": null
 }}
 Rules:
-- Put any URLs, domains, Linktree/GitHub/application links seen in caption, speech, or video inside "links" (and preserve them in "on_screen_text").
+- Put any URLs, domains, Linktree/GitHub/application links seen in caption, speech, or video inside "links" (only include text actually visible in frames in "on_screen_text").
 - If the video and caption lack enough detail to explain the main topic, tool, or job opening, set "search_query" to a concise web search query (e.g. company + role or topic name); otherwise null.
 - For a specific job or internship opening, replace "job" with an object containing any explicitly stated company, role, location, work_mode (Remote, Hybrid or On-site), deadline, skills (comma-separated), experience, salary or stipend with currency and period, employment_type, eligibility, and how_to_apply (preferring the direct application URL if found). Omit unknown fields. Use null for non-job content.
+- Return transcript and on_screen_text as strings. Use an empty string when no speech or readable text is present. Never infer either field from a caption or a web page.
 - Only return raw JSON.
 """
 
     try:
         video_ready = False
-        if video_path and os.path.exists(video_path):
+        media_part = None
+        if video_path and os.path.isfile(video_path) and 0 < os.path.getsize(video_path) <= 12 * 1024 * 1024:
+            media_part = types.Part.from_bytes(data=Path(video_path).read_bytes(), mime_type="video/mp4")
+            video_ready = True
+        elif video_path and os.path.exists(video_path):
             try:
                 uploaded_file = client.files.upload(file=video_path)
-                for _ in range(25):
+                for _ in range(60):
                     state = client.files.get(name=uploaded_file.name).state
                     state_str = str(getattr(state, "name", state)).upper()
                     if state_str.endswith("ACTIVE"):
@@ -294,16 +319,20 @@ Rules:
                 pass
 
         if video_ready:
-            contents = [uploaded_file, prompt]
+            contents = [media_part or uploaded_file, prompt]
         else:
             contents = [prompt + "\nNote: Video media was unavailable; use caption and crawled link context. Leave transcript empty if unknown."]
 
         raw_text = _generate_with_model_fallback(client, contents)
         data = _parse_json_response(raw_text)
 
-        summary = (data.get("summary") or "").strip()
-        transcript = (data.get("transcript") or "").strip() if video_ready else "Transcript unavailable (video unavailable)."
-        on_screen_text = (data.get("on_screen_text") or "").strip() if video_ready else ""
+        def media_string(value):
+            if isinstance(value, list):
+                return "\n".join(line.strip() for line in value if isinstance(line, str) and line.strip())
+            return value.strip() if isinstance(value, str) else ""
+        summary = media_string(data.get("summary"))
+        transcript = media_string(data.get("transcript")) if video_ready else "Transcript unavailable (video unavailable)."
+        on_screen_text = media_string(data.get("on_screen_text")) if video_ready else ""
         model_links = [u for u in (data.get("links") or []) if isinstance(u, str)]
         tags = [str(t).strip("#").lower() for t in (data.get("tags") or []) if str(t).strip()]
         job = data.get("job") if isinstance(data.get("job"), dict) else None
@@ -347,13 +376,15 @@ Keep existing job fields. Add skills, experience, salary, eligibility and applic
                 pass
 
         web_notes = _format_crawled_context(pre_pages + new_pages, all_links)
-        if web_notes:
-            on_screen_text = (on_screen_text + "\n\n" + web_notes).strip() if on_screen_text else web_notes
+        if web_notes and not video_path:
+            on_screen_text = web_notes
 
         result = {
             "summary": summary or caption[:250] or f"Instagram Reel from @{creator or 'creator'}",
             "transcript": transcript,
+            "web_notes": web_notes,
             "on_screen_text": on_screen_text,
+            "video_analyzed": video_ready,
             "tags": tags[:6],
         }
         if job is not None:
@@ -373,7 +404,10 @@ Keep existing job fields. Add skills, experience, salary, eligibility and applic
         return {
             "summary": " — ".join(p for p in summary_parts if p),
             "transcript": "Transcript unavailable (AI processing error).",
-            "on_screen_text": web_notes or "On-screen text unavailable",
+            "web_notes": web_notes,
+            "on_screen_text": "" if video_path else web_notes,
+            "video_analyzed": False,
+            "_fallback": True,
             "tags": tags[:5],
         }
     finally:
@@ -381,11 +415,6 @@ Keep existing job fields. Add skills, experience, salary, eligibility and applic
             try:
                 client.files.delete(name=uploaded_file.name)
             except Exception:
-                pass
-        if video_path and os.path.exists(video_path):
-            try:
-                os.remove(video_path)
-            except OSError:
                 pass
 
 
