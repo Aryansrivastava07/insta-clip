@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import requests
 
 from application_store import modify, read
+from job_crawler import GH_URL_RE, location_matches, role_matches
 
 
 PROFILE_FIELDS = ("First Name", "Last Name", "Email", "Phone", "LinkedIn Profile",
@@ -74,16 +75,32 @@ def form_answer(question, lead, profile):
 
 def eligible(state, lead):
     prefs = state.get("automation", {})
-    job = lead.get("board_job", {})
-    return (lead.get("board_open") and state.get("enabled") and prefs.get("submit") and lead.get("status") == "Open"
-            and matches(prefs, lead.get("board"), job.get("role", ""), job.get("location", "")))
+    job = lead.get("board_job", {}) or lead.get("job", {})
+    if not (lead.get("board_open") and state.get("enabled") and prefs.get("submit") and lead.get("status") == "Open"):
+        return False
+    board = lead.get("board")
+    title = job.get("role", "")
+    location = job.get("location", "")
+    if board and board in prefs.get("boards", []):
+        return matches(prefs, board, title, location)
+    gh_match = GH_URL_RE.match(lead.get("posting", ""))
+    has_gh = bool((board and lead.get("board_id")) or gh_match)
+    if has_gh and (lead.get("sources") or lead.get("forum") or lead.get("discovered_by")):
+        if lead.get("sources") and not (prefs.get("role") or prefs.get("skills")):
+            return True
+        return (role_matches(prefs.get("role", ""), title, skills=prefs.get("skills", ""))
+                and location_matches(prefs.get("location", ""), location))
+    return False
 
 
 def submit_form(lead, profile, claim):
     """Return a hold reason before submission. Claim durably before the irreversible click."""
     from playwright.sync_api import sync_playwright
 
-    url = f"https://job-boards.greenhouse.io/{lead['board']}/jobs/{lead['board_id']}"
+    board, board_id = lead.get("board", ""), lead.get("board_id", "")
+    if (not board or not board_id) and (gh_match := GH_URL_RE.match(lead.get("posting", ""))):
+        board, board_id = gh_match.groups()
+    url = f"https://job-boards.greenhouse.io/{board}/jobs/{board_id}"
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         context = browser.new_context(service_workers="block")

@@ -11,6 +11,7 @@ import database
 import application_store as store
 import applications as jobs
 import job_automation as automation
+import job_crawler as crawler
 
 
 class ApplicationTests(unittest.TestCase):
@@ -170,3 +171,106 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(state["test_email"]["status"], "sent")
             self.assertEqual(state["last_email_kind"], "Test")
             self.assertEqual(state["morning_run"], {"done": "2026-11-30"})
+
+    def test_employer_crawler_resolves_missing_reel_posting_and_lever_link(self):
+        database.db_save_reel(
+            self.uid, "reel_no_link", "https://instagram.com/reel/reel_no_link", "AcmeLabs",
+            "AcmeLabs is hiring a Python AI Developer (Remote)", "", "", "",
+            '["job"]', '{"company":"AcmeLabs","role":"Python AI Developer","location":"Remote"}', "[]"
+        )
+        database.db_save_reel(
+            self.uid, "reel_lever", "https://instagram.com/reel/reel_lever", "BetaCorp",
+            "BetaCorp hiring Backend Engineer", "", "", "",
+            '["job"]', '{"company":"BetaCorp","role":"Backend Engineer","location":"Remote"}', "[]"
+        )
+        jobs.discover(self.uid)
+
+        def fake_crawl(company, role, caption="", location=""):
+            if "AcmeLabs" in company:
+                return ("https://job-boards.greenhouse.io/acmelabs/jobs/777",
+                        [{"title": "Python & AI Engineer", "url": "https://job-boards.greenhouse.io/acmelabs/jobs/777"}])
+            return ("https://jobs.lever.co/betacorp/abc-123",
+                    [{"title": "Backend Engineer", "url": "https://jobs.lever.co/betacorp/abc-123"}])
+
+        with patch.object(jobs, "find_employer_posting", side_effect=fake_crawl):
+            resolved = jobs.crawl_missing_postings(self.uid)
+        self.assertEqual(resolved, 2)
+        leads = store.read(self.uid)[1]["leads"]
+        self.assertEqual(leads["reel_no_link"]["posting"], "https://job-boards.greenhouse.io/acmelabs/jobs/777")
+        self.assertEqual(leads["reel_no_link"]["board"], "acmelabs")
+        self.assertEqual(leads["reel_no_link"]["board_id"], "777")
+        self.assertTrue(leads["reel_no_link"]["board_open"])
+        self.assertEqual(leads["reel_lever"]["posting"], "https://jobs.lever.co/betacorp/abc-123")
+        self.assertFalse(leads["reel_lever"].get("board"))
+
+    def test_forum_crawler_filters_matches_auto_applies_and_includes_in_digest(self):
+        jobs.save_profile(
+            jobs.ApplicantSettings(
+                profile={"First Name": "Asha", "Email": "asha@example.com"},
+                boards=[],
+                role="Python & AI Developer",
+                skills="FastAPI, LangChain",
+                location="Remote",
+                forums_enabled=True,
+                submit=True,
+            ),
+            self.user,
+        )
+        store.modify(self.uid, lambda s: s.update(enabled=True))
+
+        remotive_res = Mock(ok=True)
+        remotive_res.raise_for_status = Mock()
+        remotive_res.json.return_value = {"jobs": [
+            {"title": "Senior Python AI Engineer", "company_name": "NeuralCo",
+             "candidate_required_location": "Remote", "url": "https://remotive.com/remote-jobs/neural-1",
+             "tags": ["python", "ai"], "description": "Build LLM agents with FastAPI"},
+            {"title": "Enterprise Java Developer", "company_name": "OldBank",
+             "candidate_required_location": "Remote", "url": "https://remotive.com/remote-jobs/java-2",
+             "tags": ["java"], "description": "Spring Boot"},
+        ]}
+        wwr_res = Mock(ok=True)
+        wwr_res.raise_for_status = Mock()
+        wwr_res.text = (
+            "<rss><channel><item>"
+            "<title>CloudAI: AI Platform Engineer</title>"
+            "<link>https://weworkremotely.com/remote-jobs/cloudai-1</link>"
+            "<region>Anywhere in the World</region>"
+            "<category>Programming</category>"
+            "<description>Python and FastAPI backend</description>"
+            "</item></channel></rss>"
+        )
+
+        def fake_get(url, **kwargs):
+            if "remotive.com" in url:
+                return remotive_res
+            if "weworkremotely.com" in url:
+                return wwr_res
+            raise crawler.requests.RequestException("offline mock")
+
+        def fake_crawl_url(url, max_chars=2000):
+            if "neural-1" in url:
+                return {"url": url, "title": "Apply", "description": "", "snippet": "",
+                        "links": ["https://job-boards.greenhouse.io/neuralco/jobs/888"]}
+            return {"url": url, "title": "Apply", "description": "", "snippet": "", "links": []}
+
+        with patch.object(crawler.requests, "get", side_effect=fake_get), \
+             patch.object(crawler, "crawl_url", side_effect=fake_crawl_url), \
+             patch.object(jobs, "load_questions", return_value=[{"label": "Email", "name": "email", "required": True, "options": []}]), \
+             patch.object(automation, "submit_form", side_effect=lambda lead, profile, claim: "confirmed" if claim() else "") as send:
+            report = jobs.refresh_boards(self.user)
+            self.assertEqual(report["forum_added"], 2)
+            self.assertEqual(report["forums_checked"], 2)
+            automation.apply_matches(self.uid, jobs.today())
+            send.assert_called_once()
+
+        state = store.read(self.uid)[1]
+        filed = [v for v in state["leads"].values() if v.get("forum") == "Remotive"]
+        self.assertEqual(len(filed), 1)
+        self.assertEqual(filed[0]["status"], "Filed")
+        self.assertEqual(filed[0]["posting"], "https://job-boards.greenhouse.io/neuralco/jobs/888")
+
+        text, html = jobs.digest_content(state, jobs.today())
+        self.assertIn("Auto-applied today (1):", text)
+        self.assertIn("NeuralCo", text)
+        self.assertIn("via We Work Remotely", text)
+        self.assertIn("https://weworkremotely.com/remote-jobs/cloudai-1", html)

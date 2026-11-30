@@ -169,10 +169,11 @@ function applicationCard(lead) {
   const summary = node("summary", title + " — " + lead.action);
   card.append(summary);
   if (lead.snooze && lead.status === "Open") card.append(node("p", "Reminder from " + lead.snooze));
-  card.append(node("p", [job.location, job.deadline && "Deadline " + job.deadline, job.how_to_apply].filter(Boolean).join(" · ")));
+  card.append(node("p", [job.location, lead.forum && "Forum: " + lead.forum, job.deadline && "Deadline " + job.deadline, job.how_to_apply].filter(Boolean).join(" · ")));
   const links = node("div", "");
   links.className = "filter-actions";
   if (Object.keys(lead.sources).length) links.append(externalLink("Source reel", Object.values(lead.sources)[0]));
+  if (lead.forum_url && lead.forum_url !== lead.posting) links.append(externalLink("Forum post", lead.forum_url));
   if (lead.posting) {
     const posting = externalLink("Open employer posting", lead.posting);
     if (lead.action === "Review posting") posting.dataset.nextAction = "";
@@ -319,7 +320,9 @@ document.getElementById("applicantOpen").onclick = async () => {
   const prefs = queueState.automation;
   applicantForm.elements.boards.value = (prefs.boards || []).join(", ");
   applicantForm.elements.role.value = prefs.role || "";
+  applicantForm.elements.skills.value = prefs.skills || "";
   applicantForm.elements.location.value = prefs.location || "";
+  applicantForm.elements.forums_enabled.checked = prefs.forums_enabled !== false;
   applicantForm.elements.submit.checked = !!prefs.submit;
   document.getElementById("profileMessage").textContent = "";
   applicantDialog.showModal();
@@ -332,7 +335,8 @@ applicantForm.onsubmit = async event => {
   try {
     await jobApi("/profile", {method:"PUT", body:JSON.stringify({
       profile, boards:fields.boards.value.split(",").map(s => s.trim()).filter(Boolean),
-      role:fields.role.value, location:fields.location.value, submit:fields.submit.checked
+      role:fields.role.value, skills:fields.skills.value, location:fields.location.value,
+      forums_enabled:fields.forums_enabled.checked, submit:fields.submit.checked
     })});
     applicantDialog.close();
     await loadApplications();
@@ -341,13 +345,20 @@ applicantForm.onsubmit = async event => {
 };
 document.getElementById("discoverJobs").onclick = async event => {
   const button = event.currentTarget;
-  if (!queueState?.automation.boards?.length) return document.getElementById("applicantOpen").click();
+  const prefs = queueState?.automation || {};
+  const hasMissingReel = (queueState?.leads || []).some(l => l.status === "Open" && !l.posting);
+  if (!prefs.boards?.length && !prefs.role && !prefs.skills && !hasMissingReel) {
+    return document.getElementById("applicantOpen").click();
+  }
   button.disabled = true;
-  button.textContent = "Finding openings…";
+  button.textContent = "Crawling forums & links…";
   try {
     const result = await (await jobApi("/discover", {method:"POST"})).json();
     await loadApplications();
-    showToast(result.added + " new openings." + (result.unavailable.length ? " Unavailable boards: " + result.unavailable.join(", ") : ""));
+    const parts = [result.added + " new openings"];
+    if (result.crawled) parts.push(result.crawled + " employer link(s) found");
+    if (result.unavailable?.length) parts.push("Unavailable boards: " + result.unavailable.join(", "));
+    showToast(parts.join(" · ") + ".");
   } catch (err) { showToast(err.message); }
-  finally { button.disabled = false; button.textContent = "Find matching openings"; }
+  finally { button.disabled = false; button.textContent = "Find forum & employer jobs"; }
 };

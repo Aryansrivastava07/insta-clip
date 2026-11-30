@@ -1,5 +1,6 @@
 """Job discovery, held application drafts and the morning reminder."""
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -27,6 +28,7 @@ from application_store import account_ids, modify, read
 from database import db_get_user_by_id, db_get_user_reels
 from jobs import job_for_reel
 from job_automation import PROFILE_FIELDS, apply_matches, form_answer, import_boards
+from job_crawler import fetch_daily_forum_jobs, find_employer_posting, normalize_gh_url, parse_gh_parts
 
 router = APIRouter(prefix="/api/applications")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -138,38 +140,133 @@ def load_questions(url):
 
 
 def save_questions(uid, key, posting, questions):
+    gh = parse_gh_parts(posting)
     def update(s):
         item = s["leads"][key]
         if item["posting"] == posting:
             item["questions"] = questions
+            if gh:
+                item.setdefault("board", gh[0])
+                item.setdefault("board_id", gh[1])
+                item["board_open"] = True
+                item.setdefault("board_job", dict(item.get("job", {})))
     modify(uid, update)
+
+
+def crawl_missing_postings(uid):
+    """Search ATS boards and the web for direct employer links on open leads missing a posting URL."""
+    reels_by_id = {r["reel_id"]: r.get("caption") or "" for r in db_get_user_reels(uid)}
+    resolved = 0
+    for item in list(read(uid)[1].get("leads", {}).values()):
+        if item["status"] != "Open" or item["posting"] or item.get("candidates"):
+            continue
+        job = item.get("job", {})
+        company = job.get("company", "")
+        role = job.get("role", "")
+        location = job.get("location", "")
+        captions = " ".join(reels_by_id.get(rid, "") for rid in item.get("sources", {}))
+        best_url, candidates = find_employer_posting(company, role, caption=captions, location=location)
+        if not best_url and not candidates:
+            continue
+        def attach(s, lead_id=item["id"], posting=best_url, cands=candidates):
+            lead = s.get("leads", {}).get(lead_id)
+            if not lead or lead["posting"]:
+                return False
+            if cands:
+                lead["candidates"] = cands[:6]
+            if posting and not any(v["posting"] == posting for v in s["leads"].values()):
+                lead["posting"] = normalize_gh_url(posting)
+                lead["discovered_by"] = "crawler"
+                if gh := parse_gh_parts(lead["posting"]):
+                    lead["board"], lead["board_id"] = gh
+                    lead["board_open"] = True
+                    lead["board_job"] = dict(lead.get("job", {}))
+                return True
+            return False
+        if modify(uid, attach):
+            resolved += 1
+    return resolved
+
+
+def import_forum_jobs(uid, resolve_links=True):
+    """Fetch matching daily jobs from public job forums and enqueue unique leads."""
+    state = read(uid)[1]
+    prefs = state.get("automation", {})
+    if not prefs.get("forums_enabled", True):
+        return {"added": 0, "forums_checked": 0, "unavailable": []}
+    report = fetch_daily_forum_jobs(prefs, profile_skills=prefs.get("skills", ""), limit=15, resolve_links=resolve_links)
+    if not report["jobs"]:
+        return {"added": 0, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
+
+    def merge(s):
+        leads = s.setdefault("leads", {})
+        existing_urls = {normalize_gh_url(v.get("posting", "")) for v in leads.values() if v.get("posting")}
+        existing_roles = {
+            ((v.get("job") or {}).get("company", "").casefold().strip(),
+             (v.get("job") or {}).get("role", "").casefold().strip())
+            for v in leads.values()
+        }
+        added = 0
+        for item in report["jobs"]:
+            posting = normalize_gh_url(item["posting"])
+            job = item["job"]
+            role_key = (job.get("company", "").casefold().strip(), job.get("role", "").casefold().strip())
+            if posting in existing_urls or role_key in existing_roles:
+                continue
+            key = "forum-" + hashlib.sha1(posting.encode()).hexdigest()[:12]
+            if key in leads:
+                continue
+            lead = {
+                "id": key,
+                "sources": {},
+                "forum": item["forum"],
+                "forum_url": item["forum_url"],
+                "discovered_by": "forum",
+                "posting": posting,
+                "status": "Open",
+                "job": job,
+                "answers": {},
+                "questions": [],
+                "snooze": "",
+                "applied": "",
+                "confirmation": "",
+                "resume": "",
+            }
+            if item["board"] and item["board_id"]:
+                lead.update(board=item["board"], board_id=item["board_id"], board_open=True, board_job=dict(job))
+            leads[key] = lead
+            existing_urls.add(posting)
+            existing_roles.add(role_key)
+            added += 1
+        return added
+
+    added = modify(uid, merge)
+    return {"added": added, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
 
 
 def prepare(uid):
     discover(uid)
     report = import_boards(uid)
+    crawl_missing_postings(uid)
+    forum_report = import_forum_jobs(uid)
+    unavailable_notes = []
     if report["unavailable"]:
-        modify(uid, lambda s: s.update(sync_note="Could not refresh employer boards: " + ", ".join(report["unavailable"])))
-    for item in read(uid)[1].get("leads", {}).values():
-        if item["status"] == "Open" and not item["posting"] and not item.get("candidates"):
-            company = item["job"].get("company", "")
-            role = item["job"].get("role", "")
-            board = re.sub(r"[^a-z0-9]", "", company.lower())
-            if board and role:
-                try:
-                    res = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs", timeout=10)
-                    if res.ok:
-                        matches = [{"title": j["title"], "url": j["absolute_url"]} for j in res.json().get("jobs", [])
-                                   if role.casefold() in j["title"].casefold() and valid_url(j.get("absolute_url", ""))]
-                        modify(uid, lambda s: s["leads"][item["id"]].update(candidates=matches[:6]))
-                except requests.RequestException:
-                    LOG.info("Could not look up employer board for account %s", uid)
+        unavailable_notes.append("Could not refresh employer boards: " + ", ".join(report["unavailable"]))
+    if forum_report.get("unavailable") and forum_report.get("forums_checked") == 0:
+        unavailable_notes.append("Daily job forums were temporarily unreachable.")
+    if unavailable_notes:
+        modify(uid, lambda s: s.update(sync_note=" ".join(unavailable_notes)))
+    for item in list(read(uid)[1].get("leads", {}).values()):
         if item["status"] == "Open" and GH.fullmatch(item["posting"]) and not item["questions"]:
             try:
                 save_questions(uid, item["id"], item["posting"], load_questions(item["posting"]))
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (404, 410):
+                    modify(uid, lambda s, k=item["id"]: s["leads"][k].update(board_open=False))
+                else:
+                    LOG.info("Posting questions unavailable for account %s", uid)
             except requests.RequestException:
                 LOG.info("Posting questions unavailable for account %s", uid)
-
 
     apply_matches(uid, today(), report["unavailable"])
 
@@ -240,6 +337,8 @@ class ApplicantSettings(BaseModel):
     boards: list[str] = Field(default_factory=list, max_length=5)
     role: str = Field(default="", max_length=100)
     location: str = Field(default="", max_length=100)
+    skills: str = Field(default="", max_length=300)
+    forums_enabled: bool = True
     submit: bool = False
 
 
@@ -250,8 +349,8 @@ def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
         raise HTTPException(422, "Enter Greenhouse board names, separated by commas.")
     if boards and not req.role.strip():
         raise HTTPException(422, "Enter a target role for job discovery.")
-    if req.submit and not boards:
-        raise HTTPException(422, "Select at least one employer board for automatic applications.")
+    if req.submit and not boards and not (req.forums_enabled and (req.role.strip() or req.skills.strip())):
+        raise HTTPException(422, "Enter a target role/skills for daily job forums or select at least one employer board.")
     if any(k not in PROFILE_FIELDS or len(v) > 30000 for k, v in req.profile.items()):
         raise HTTPException(422, "Invalid application profile field.")
     def save(s):
@@ -261,14 +360,33 @@ def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
                 profile[key] = value.strip()
             else:
                 profile.pop(key, None)
-        s["automation"] = dict(boards=boards, role=req.role.strip(), location=req.location.strip(), submit=req.submit)
+        s["automation"] = dict(boards=boards, role=req.role.strip(), location=req.location.strip(),
+                               skills=req.skills.strip(), forums_enabled=req.forums_enabled, submit=req.submit)
     modify(user["id"], save)
     return {"saved": True}
 
 
 @router.post("/discover")
 def refresh_boards(user=Depends(get_current_user)):
-    return import_boards(user["id"])
+    uid = user["id"]
+    discover(uid)
+    board_report = import_boards(uid)
+    crawled = crawl_missing_postings(uid)
+    forum_report = import_forum_jobs(uid)
+    for item in list(read(uid)[1].get("leads", {}).values()):
+        if item["status"] == "Open" and GH.fullmatch(item["posting"]) and not item["questions"]:
+            try:
+                save_questions(uid, item["id"], item["posting"], load_questions(item["posting"]))
+            except requests.RequestException:
+                continue
+    return {
+        "added": board_report["added"] + forum_report["added"],
+        "board_added": board_report["added"],
+        "forum_added": forum_report["added"],
+        "crawled": crawled,
+        "forums_checked": forum_report["forums_checked"],
+        "unavailable": board_report["unavailable"],
+    }
 
 
 class Preferences(BaseModel):
@@ -497,24 +615,47 @@ def request_test_email(user=Depends(get_current_user)):
 
 def digest_content(state, day):
     due = due_leads(state, day)
+    auto_applied = [v for v in state.get("leads", {}).values() if v.get("status") == "Filed" and v.get("applied") == day]
     overview = f"{len(due)} job application(s) to review."
+    if auto_applied:
+        overview += f" {len(auto_applied)} auto-applied today."
     lines = [overview, state.get("sync_note", "")]
     rich = [f"<h2>{escape(overview)}</h2>", f"<p>{escape(lines[1])}</p>"]
     base = os.getenv("APP_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "http://localhost:" + os.getenv("PORT", "8000")
     queue_url = base.rstrip("/") + "/#applications"
     checks = [v for v in state.get("leads", {}).values() if v["status"] == "Check confirmation"]
+
+    if auto_applied:
+        heading = f"Auto-applied today ({len(auto_applied)}):"
+        lines.append(heading)
+        rich.append(f"<h3>{escape(heading)}</h3>")
+        for v in auto_applied:
+            j = v["job"]
+            title = " · ".join(filter(None, [j.get("company") or "Company unspecified",
+                                             j.get("role") or "Role unspecified", v.get("forum") or ""]))
+            url = queue_url + "/" + quote(v["id"], safe="")
+            conf = v.get("confirmation") or "Filed"
+            lines.append(f"{title} — {conf}: {v.get('posting') or url}")
+            rich.append(f'<p><strong>{escape(title)}</strong><br>{escape(conf)} · <a href="{escape(v.get("posting") or url)}">Posting</a></p>')
+
     for v in due + checks:
         if checks and v is checks[0]:
             heading = f"Check submission confirmation for {len(checks)} application(s)."
             lines.append(heading)
-            rich.append(f"<h3>{heading}</h3>")
+            rich.append(f"<h3>{escape(heading)}</h3>")
         j = v["job"]
+        forum_tag = f"via {v['forum']}" if v.get("forum") else ""
         title = " · ".join(filter(None, [j.get("company") or "Company unspecified",
-                             j.get("role") or "Role unspecified", j.get("deadline")]))
+                             j.get("role") or "Role unspecified", j.get("location") or "", forum_tag, j.get("deadline")]))
         action = next_action(v, state.get("profile", {}))
         url = queue_url + "/" + quote(v["id"], safe="")
-        lines.append(f"{title}\n{action}: {url}")
-        rich.append(f'<p><strong>{escape(title)}</strong><br><a href="{escape(url)}">{escape(action)}</a></p>')
+        posting = v.get("posting") or ""
+        if posting:
+            lines.append(f"{title}\nApply: {posting}\n{action}: {url}")
+            rich.append(f'<p><strong>{escape(title)}</strong><br><a href="{escape(posting)}">Employer posting</a> · <a href="{escape(url)}">{escape(action)}</a></p>')
+        else:
+            lines.append(f"{title}\n{action}: {url}")
+            rich.append(f'<p><strong>{escape(title)}</strong><br><a href="{escape(url)}">{escape(action)}</a></p>')
     lines.append(queue_url)
     rich.append(f'<p><a href="{escape(queue_url)}">Open job applications</a></p>')
     return "\n".join(filter(None, lines)), "".join(rich)
