@@ -4,6 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>InstaClip - AI Reel Knowledge Base</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#6366f1">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -83,7 +86,7 @@
     <!-- SEARCH & DISCOVERY BAR -->
     <main class="main-content">
       <details id="collector" class="applications-panel">
-        <summary>Instagram collection</summary>
+        <summary>Telegram &amp; Web Share Collection</summary>
         <div class="application-body">
           <div class="filter-actions">
             <span id="collectorLoader" class="spinner hidden" aria-hidden="true"></span>
@@ -92,10 +95,13 @@
           <p id="collectorCode" aria-live="polite"></p>
           <div class="filter-actions">
             <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
-            <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm Instagram account</button>
+            <a id="collectorOpenTg" class="btn btn-primary btn-sm hidden" target="_blank" rel="noopener noreferrer">Open in Telegram</a>
+            <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm account</button>
             <button id="collectorUnlink" class="btn btn-secondary btn-sm hidden">Unlink</button>
             <button id="collectorRefresh" class="btn btn-secondary btn-sm">Refresh collection</button>
+            <button id="installPwaBtn" type="button" class="btn btn-secondary btn-sm" onclick="installPwa()">Install App (Share Sheet)</button>
           </div>
+          <p id="pwaShareHint" class="help-text">Tip: Install InstaClip as an app on your phone so you can tap <strong>Share → InstaClip</strong> directly from Instagram Reels, or share to your linked Telegram bot.</p>
           <div id="collectorShares"></div>
         </div>
       </details>
@@ -230,25 +236,29 @@
     </div>
   </div>
 
-  <!-- MANUAL ADD REEL MODAL -->
+  <!-- MANUAL ADD REEL / JOB MODAL -->
   <div id="addModal" class="modal-overlay hidden" onclick="closeModalOnBackdrop(event, 'addModal')">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Add Reel by URL</h3>
+        <h3>Add Reel or Job Link</h3>
         <button class="modal-close-btn" onclick="closeModal('addModal')">✕</button>
       </div>
       <div class="modal-body">
-        <p>Paste any Instagram Reel link to index its speech, text, and context immediately:</p>
+        <p>Paste an Instagram Reel link, a Greenhouse/career job URL, or job post notes to index it and queue any job leads:</p>
         <div class="input-group">
-          <label for="manualReelUrl">Instagram Reel URL</label>
-          <input type="text" id="manualReelUrl" placeholder="https://www.instagram.com/reel/C8qXyz.../">
+          <label for="manualReelUrl">Reel or Job URL</label>
+          <input type="text" id="manualReelUrl" placeholder="https://www.instagram.com/reel/... or job posting URL">
+        </div>
+        <div class="input-group">
+          <label for="manualJobNotes">Caption or Job Notes (optional)</label>
+          <textarea id="manualJobNotes" rows="3" placeholder="Optional caption, role, company, or apply instructions"></textarea>
         </div>
         <div id="addMsg" class="settings-msg hidden"></div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('addModal')">Cancel</button>
         <button id="addReelBtn" class="btn btn-primary" onclick="submitManualReel()">
-          <span class="btn-text">Index Reel</span>
+          <span class="btn-text">Index Content</span>
           <div class="spinner hidden"></div>
         </button>
       </div>
@@ -258,8 +268,8 @@
   <!-- TOAST NOTIFICATION CONTAINER -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=shared-inbox-1"></script>
+  <script src="/static/app.js?v=pwa-tg-1"></script>
   <script src="/static/applications.js?v=2"></script>
-  <script src="/static/collector.js?v=2"></script>
+  <script src="/static/collector.js?v=pwa-tg-1"></script>
 </body>
 </html>

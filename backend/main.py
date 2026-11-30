@@ -1,8 +1,12 @@
+import hashlib
 import os
 import json
+import re
+import threading
 from pathlib import Path
 from datetime import date
 from typing import Optional, List
+import requests
 from fastapi import FastAPI, Depends, HTTPException, Query, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -12,6 +16,7 @@ from pydantic import BaseModel
 from database import (
     init_db,
     db_create_user,
+    db_get_user_by_id,
     db_get_user_by_username,
     db_update_user_settings,
     db_save_reel,
@@ -33,15 +38,22 @@ from processor import (
     generate_embedding, post_date
 )
 from search import search_reels
-from jobs import clean_job
-from applications import router as applications_router, start_worker, record_sync
+from jobs import clean_job, job_for_reel
+from applications import GH, router as applications_router, start_worker, record_sync, prepare
 
 # Initialize database schema / connect to Prisma
 init_db()
 
 app = FastAPI(title="InstaClip - AI Reel Knowledge Base", version="1.0.0")
 
-from collector import router as collector_router
+from collector import (
+    HTTPS_URL,
+    register_telegram_webhook,
+    router as collector_router,
+    safe_link,
+    send_telegram_message,
+    set_share_processor,
+)
 
 app.include_router(collector_router)
 app.include_router(applications_router)
@@ -50,6 +62,9 @@ app.include_router(applications_router)
 @app.on_event("startup")
 def start_job_reminders():
     app.state.job_worker = None if os.getenv("JOB_SCHEDULER") == "external" else start_worker(sync_inbox)
+    base_url = os.getenv("APP_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    if os.getenv("TELEGRAM_BOT_TOKEN") and base_url:
+        threading.Thread(target=register_telegram_webhook, args=(base_url,), daemon=True).start()
 
 
 @app.on_event("shutdown")
@@ -108,6 +123,7 @@ def get_me(user: dict = Depends(get_current_user)):
         "id": user["id"],
         "username": user["username"],
         "shared_collector": bool(os.getenv("META_IG_ACCOUNT_ID")),
+        "telegram_collector": bool(os.getenv("TELEGRAM_BOT_TOKEN")),
         "has_ig_session": bool(user.get("ig_session_id")),
         "has_gemini_key": bool(user.get("gemini_api_key")),
         "ig_session_preview": user["ig_session_id"][:10] + "..." if user.get("ig_session_id") else "",
@@ -126,6 +142,166 @@ def update_settings(req: UserSettingsReq, user: dict = Depends(get_current_user)
 
 class ManualIndexReq(BaseModel):
     reel_url: str
+
+
+class SharedIndexReq(BaseModel):
+    url: str = ""
+    text: str = ""
+    title: str = ""
+
+
+def resolve_instagram_share_url(url: str) -> str:
+    if not url or not re.match(r"https?://(?:www\.)?instagram\.com/share/", url, re.I):
+        return url
+    try:
+        res = requests.get(
+            url,
+            allow_redirects=True,
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        return res.url or url
+    except requests.RequestException:
+        return url
+
+
+def fetch_greenhouse_job_info(url: str) -> dict:
+    match = GH.fullmatch((url or "").split("?")[0].split("#")[0].rstrip("/"))
+    if not match:
+        return {}
+    board, number = match.groups()
+    try:
+        res = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{number}", timeout=8)
+        if not res.ok:
+            return {}
+        data = res.json()
+        loc = (data.get("location") or {}).get("name") or ""
+        return {
+            "company": data.get("company_name") or board,
+            "role": data.get("title") or "",
+            "location": loc,
+            "how_to_apply": data.get("absolute_url") or url,
+        }
+    except requests.RequestException:
+        return {}
+
+
+def index_shared_content(
+    user_id: int,
+    url: str = "",
+    text: str = "",
+    title: str = "",
+    notify_chat_id: Optional[str] = None,
+) -> dict:
+    user = db_get_user_by_id(user_id)
+    if not user:
+        raise ValueError("User not found")
+
+    raw_url = (url or "").strip()
+    raw_text = (text or "").strip()
+    raw_title = (title or "").strip()
+
+    if not raw_url and raw_text:
+        m = HTTPS_URL.search(raw_text)
+        if m:
+            raw_url = m.group(0).rstrip(".,;)")
+
+    resolved_url = resolve_instagram_share_url(raw_url)
+    shortcode = extract_shortcode_from_url(resolved_url) or extract_shortcode_from_url(raw_text)
+
+    if shortcode:
+        reel_info = {
+            "reel_id": shortcode,
+            "reel_url": f"https://www.instagram.com/reel/{shortcode}/",
+            "creator_username": None,
+            "caption": "\n".join(filter(None, [raw_title, raw_text])).strip(),
+            "thumbnail_url": None,
+        }
+        success = process_and_save_reel(
+            user_id=user_id,
+            reel_info=reel_info,
+            gemini_key=user.get("gemini_api_key"),
+            session_id=user.get("ig_session_id"),
+        )
+        reel_id = shortcode
+        kind = "reel"
+    else:
+        clean_url = safe_link(resolved_url)
+        combined = "\n".join(filter(None, [raw_title, raw_text, clean_url])).strip()
+        if not clean_url and not combined:
+            raise ValueError("Provide a valid Instagram Reel URL, job URL, or job text.")
+        reel_id = "share-" + hashlib.sha256((clean_url or combined).encode()).hexdigest()[:12]
+        gh_job = fetch_greenhouse_job_info(clean_url)
+        gemini_key = user.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY")
+        if gemini_key:
+            ai_data = analyze_reel_with_gemini(
+                gemini_api_key=gemini_key,
+                reel_url=clean_url or "https://instaclip.local/share",
+                caption=combined,
+                creator="shared",
+                video_path=None,
+            )
+            if clean_url and isinstance(ai_data.get("job"), dict) and not ai_data["job"].get("how_to_apply"):
+                ai_data["job"]["how_to_apply"] = clean_url
+            elif gh_job and not ai_data.get("job"):
+                ai_data["job"] = gh_job
+        else:
+            job_guess = gh_job or job_for_reel({"caption": combined}) or (
+                {"how_to_apply": clean_url, "role": raw_title or "Shared job link"} if clean_url else None
+            )
+            ai_data = {
+                "summary": (f"{gh_job.get('role', '')} at {gh_job.get('company', '')}".strip(" at") if gh_job else combined[:250]),
+                "transcript": "",
+                "on_screen_text": combined[:1000],
+                "tags": ["shared", "job"] if job_guess else ["shared"],
+            }
+            if job_guess:
+                ai_data["job"] = job_guess
+
+        full_text = f"shared {combined} {ai_data['summary']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
+        emb = generate_embedding(full_text, user.get("gemini_api_key"))
+        success = db_save_reel(
+            user_id=user_id,
+            reel_id=reel_id,
+            reel_url=clean_url or f"https://instaclip.local/share/{reel_id}",
+            creator_username="shared",
+            caption=combined,
+            summary=ai_data["summary"],
+            transcript=ai_data.get("transcript", ""),
+            on_screen_text=ai_data.get("on_screen_text", ""),
+            tags=json.dumps(ai_data["tags"]),
+            thumbnail_url=None,
+            embedding=json.dumps(emb),
+            posted_on=post_date(),
+            job_data=json.dumps(clean_job(ai_data["job"])) if ai_data.get("job") else None,
+        )
+        kind = "job_share"
+
+    lead = None
+    if success:
+        try:
+            prepare(user_id)
+        except Exception:
+            pass
+        leads = read_workspace(user_id)[1].get("leads", {})
+        lead = next((v for v in leads.values() if reel_id in (v.get("sources") or {})), None)
+
+    if notify_chat_id:
+        if not success:
+            send_telegram_message(notify_chat_id, "Could not index that link. Please check the URL or try sharing again.")
+        elif lead:
+            job = lead.get("job") or {}
+            role = job.get("role") or "Job opening"
+            company = job.get("company") or "Company unspecified"
+            status_note = "posting linked" if lead.get("posting") else "open Job applications to set posting"
+            send_telegram_message(notify_chat_id, f"Indexed! Job lead queued: {role} at {company} ({status_note}).")
+        else:
+            send_telegram_message(notify_chat_id, f"Saved & indexed into your InstaClip library ({reel_id}).")
+
+    return {"status": "success" if success else "error", "reel_id": reel_id, "kind": kind, "job_discovered": bool(lead)}
+
+
+set_share_processor(index_shared_content)
 
 def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[str], session_id: Optional[str], retry_transcript: bool = False) -> bool:
     """Helper to analyze media and insert reel into the database."""
@@ -239,7 +415,8 @@ def sync_inbox(user: dict = Depends(get_current_user)):
 
 @app.post("/api/reels/index-manual")
 def index_manual(req: ManualIndexReq, user: dict = Depends(get_current_user)):
-    shortcode = extract_shortcode_from_url(req.reel_url)
+    resolved = resolve_instagram_share_url(req.reel_url)
+    shortcode = extract_shortcode_from_url(resolved)
     if not shortcode:
         raise HTTPException(status_code=400, detail="Invalid Instagram Reel URL. Expected format: https://www.instagram.com/reel/CODE/")
 
@@ -260,8 +437,30 @@ def index_manual(req: ManualIndexReq, user: dict = Depends(get_current_user)):
 
     if not success:
         raise HTTPException(status_code=500, detail="Failed to process and index the Reel.")
+    try:
+        prepare(user["id"])
+    except Exception:
+        pass
 
     return {"status": "success", "message": f"Reel {shortcode} indexed successfully."}
+
+
+@app.post("/api/reels/index-shared")
+def index_shared(req: SharedIndexReq, user: dict = Depends(get_current_user)):
+    try:
+        result = index_shared_content(user["id"], url=req.url, text=req.text, title=req.title)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if result.get("status") != "success":
+        raise HTTPException(status_code=500, detail="Failed to process and index shared content.")
+    return {
+        **result,
+        "message": (
+            f"Indexed {result['reel_id']} and queued job lead."
+            if result.get("job_discovered")
+            else f"Indexed {result['reel_id']} successfully."
+        ),
+    }
 
 @app.post("/api/reels/{reel_id}/retry-transcript")
 def retry_transcript(reel_id: str, user: dict = Depends(get_current_user)):
@@ -339,6 +538,24 @@ def get_user_tags(user: dict = Depends(get_current_user)):
 # --- STATIC FRONTEND SERVING ---
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+def serve_manifest():
+    manifest = FRONTEND_DIR / "manifest.webmanifest"
+    if manifest.exists():
+        return FileResponse(manifest, media_type="application/manifest+json")
+    raise HTTPException(status_code=404, detail="Manifest not found")
+
+@app.get("/sw.js", include_in_schema=False)
+def serve_sw():
+    sw = FRONTEND_DIR / "sw.js"
+    if sw.exists():
+        return FileResponse(
+            sw,
+            media_type="application/javascript",
+            headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+        )
+    raise HTTPException(status_code=404, detail="Service worker not found")
 
 @app.get("/")
 def serve_home():

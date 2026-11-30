@@ -5,15 +5,78 @@ let activeTag = null;
 let searchTimeout = null;
 let reelRequest = 0;
 let currentAuthMode = "login";
+let deferredInstallPrompt = null;
 
 // --- INITIALIZATION ---
 document.addEventListener("DOMContentLoaded", () => {
+  captureIncomingShareParams();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  window.addEventListener("beforeinstallprompt", event => {
+    event.preventDefault();
+    deferredInstallPrompt = event;
+  });
+
   if (authToken) {
     verifySession();
   } else {
     showAuthOverlay();
   }
 });
+
+function captureIncomingShareParams() {
+  const params = new URLSearchParams(window.location.search);
+  const url = (params.get("share_url") || "").trim();
+  const text = (params.get("share_text") || "").trim();
+  const title = (params.get("share_title") || "").trim();
+  if (url || text || title) {
+    sessionStorage.setItem("instaclip_pending_share", JSON.stringify({ url, text, title }));
+    const cleanUrl = window.location.pathname + window.location.hash;
+    window.history.replaceState({}, document.title, cleanUrl);
+  }
+}
+
+async function handlePendingShare() {
+  const raw = sessionStorage.getItem("instaclip_pending_share");
+  if (!raw || !authToken) return;
+  sessionStorage.removeItem("instaclip_pending_share");
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  showToast("Indexing shared content…");
+  try {
+    const res = await fetch("/api/reels/index-shared", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${authToken}`
+      },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not index shared content");
+    showToast(data.message || "Shared content indexed!");
+    loadTags();
+    loadReels();
+    loadApplications();
+  } catch (err) {
+    showToast("Share failed: " + err.message);
+  }
+}
+
+async function installPwa() {
+  if (deferredInstallPrompt) {
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice.catch(() => null);
+    deferredInstallPrompt = null;
+    return;
+  }
+  showToast("Open your browser menu (⋮ or Share) and choose 'Add to Home screen' / 'Install app' to enable Instagram Share Sheet.");
+}
 
 // --- AUTH HANDLING ---
 function showAuthOverlay() {
@@ -98,6 +161,7 @@ async function verifySession() {
     loadApplications();
     loadTags();
     loadReels();
+    handlePendingShare();
   } catch (err) {
     logout();
   }
@@ -117,21 +181,32 @@ function updateUserStatusUI() {
   if (!badge || !currentUser) return;
 
   const shared = Boolean(currentUser.shared_collector);
-  for (const el of [badge, document.getElementById("syncBtn"),
+  const telegram = Boolean(currentUser.telegram_collector);
+  const botMode = shared || telegram;
+  for (const el of [document.getElementById("syncBtn"),
     document.getElementById("igSessionInput").closest(".settings-guide"),
     document.querySelector("[name=inbox_enabled]").closest("label")]) {
-    el.classList.toggle("hidden", shared);
+    el.classList.toggle("hidden", botMode);
+  }
+  badge.classList.toggle("hidden", shared && !telegram);
+  if (telegram) {
+    badge.className = "status-pill status-connected";
+    badge.querySelector(".status-text").textContent = "Telegram & Web Share";
+    badge.onclick = () => { document.getElementById("collector").open = true; };
+    document.getElementById("collector").open = true;
+    return;
   }
   if (shared) {
     document.getElementById("collector").open = true;
     return;
   }
+  badge.onclick = openSettingsModal;
   if (currentUser.has_ig_session) {
     badge.className = "status-pill status-connected";
     badge.querySelector(".status-text").textContent = "IG: Connected";
   } else {
     badge.className = "status-pill status-disconnected";
-    badge.querySelector(".status-text").textContent = "IG: Not Connected";
+    badge.querySelector(".status-text").textContent = "Share Ready (PWA)";
   }
 }
 
@@ -439,11 +514,13 @@ async function triggerSync() {
 
 async function submitManualReel() {
   const input = document.getElementById("manualReelUrl");
+  const notesInput = document.getElementById("manualJobNotes");
   const url = input.value.trim();
+  const text = notesInput ? notesInput.value.trim() : "";
   const btn = document.getElementById("addReelBtn");
   const msgBox = document.getElementById("addMsg");
 
-  if (!url) return;
+  if (!url && !text) return;
 
   btn.querySelector(".btn-text").classList.add("hidden");
   btn.querySelector(".spinner").classList.remove("hidden");
@@ -451,22 +528,23 @@ async function submitManualReel() {
   msgBox.classList.add("hidden");
 
   try {
-    const res = await fetch("/api/reels/index-manual", {
+    const res = await fetch("/api/reels/index-shared", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${authToken}`
       },
-      body: JSON.stringify({ reel_url: url })
+      body: JSON.stringify({ url, text })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Indexing failed");
 
     loadApplications();
-    msgBox.textContent = "Reel indexed successfully!";
+    msgBox.textContent = data.message || "Content indexed successfully!";
     msgBox.className = "settings-msg success";
     msgBox.classList.remove("hidden");
     input.value = "";
+    if (notesInput) notesInput.value = "";
 
     setTimeout(() => {
       closeModal("addModal");
