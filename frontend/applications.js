@@ -68,7 +68,11 @@ function resetApplications() {
   jobRequest++;
   queueState = null;
   appList.replaceChildren();
+  document.getElementById("applicantDialog").close();
+  document.getElementById("applicantForm").reset();
   reminders.reset();
+  document.getElementById("leadQuery").value = "";
+  document.getElementById("leadStatus").value = "";
   panel.open = false;
   testEmail.disabled = true;
   for (const id of ["dailyDigest", "dueCount", "deliveryState", "lastSync", "lastEmail", "testEmailStatus"]) document.getElementById(id).textContent = "";
@@ -88,7 +92,7 @@ async function loadApplications() {
     document.getElementById("dailyDigest").textContent = state.digest || "Your first digest appears after the morning run.";
     updateReminderStatus(state);
     document.getElementById("publishSheet").classList.toggle("hidden", !state.sheet);
-    appList.replaceChildren(...state.leads.map(applicationCard));
+    renderApplicationList();
     if (!state.leads.length) appList.textContent = "Share a job reel via Telegram or PWA, or add one manually to start your queue.";
     openLinkedApplication();
   } catch (error) {
@@ -142,7 +146,7 @@ function downloadBlob(blob, filename) {
 
 function saveDraft(lead) {
   const fields = lead.questions.map(q => ({name: q.name, label: q.label,
-    value: lead.answers[q.label] || queueState.profile[q.label] || ""}));
+    value: lead.answers[q.label] || lead.filled_answers?.[q.label] || queueState.profile[q.label] || ""}));
   for (const [label, value] of Object.entries(lead.answers)) {
     if (!fields.some(f => f.label === label)) fields.push({label, value});
   }
@@ -168,7 +172,7 @@ function applicationCard(lead) {
   card.append(node("p", [job.location, job.deadline && "Deadline " + job.deadline, job.how_to_apply].filter(Boolean).join(" · ")));
   const links = node("div", "");
   links.className = "filter-actions";
-  links.append(externalLink("Source reel", Object.values(lead.sources)[0]));
+  if (Object.keys(lead.sources).length) links.append(externalLink("Source reel", Object.values(lead.sources)[0]));
   if (lead.posting) {
     const posting = externalLink("Open employer posting", lead.posting);
     if (lead.action === "Review posting") posting.dataset.nextAction = "";
@@ -198,7 +202,7 @@ function applicationCard(lead) {
     await changeLead(lead, "answer", {label, value, remember});
   };
   for (const q of lead.questions) {
-    const val = lead.answers[q.label] || queueState.profile[q.label];
+    const val = lead.answers[q.label] || lead.filled_answers?.[q.label] || queueState.profile[q.label];
     const line = node("p", q.label + (q.required ? " (required)" : "") + (val ? " · Answer saved " : " "));
     if (q.options.length) line.append(node("small", q.options.join(" / ") + " "));
     const button = actionButton(val ? "Edit answer" : "Answer", () => answer(q.label));
@@ -278,3 +282,72 @@ async function pollMorning() {
   } catch { /* The next poll retries when the server is available. */ }
 }
 setInterval(pollMorning, 60000);
+
+const applicantDialog = document.getElementById("applicantDialog");
+const applicantForm = document.getElementById("applicantForm");
+const leadQuery = document.getElementById("leadQuery");
+const leadStatus = document.getElementById("leadStatus");
+
+function renderApplicationList() {
+  if (!queueState) return;
+  const terms = leadQuery.value.toLowerCase().trim().split(/\s+/);
+  const matches = queueState.leads.filter(lead => {
+    const text = Object.values(lead.job).join(" ").toLowerCase();
+    return (!leadStatus.value || lead.status === leadStatus.value) && terms.every(term => text.includes(term));
+  });
+  appList.replaceChildren(...matches.map(applicationCard));
+  if (!matches.length) appList.textContent = "No matching applications.";
+}
+leadQuery.oninput = renderApplicationList;
+leadStatus.onchange = renderApplicationList;
+
+document.getElementById("applicantOpen").onclick = async () => {
+  if (!queueState) await loadApplications();
+  if (!queueState) return;
+  const fields = document.getElementById("profileFields");
+  fields.replaceChildren();
+  for (const name of queueState.profile_fields) {
+    const label = node("label", name === "Resume" ? "Résumé text" : name);
+    const input = document.createElement(["Resume", "Cover Letter"].includes(name) ? "textarea" : "input");
+    input.name = name;
+    input.maxLength = 30000;
+    if (name === "Email") input.type = "email";
+    input.value = queueState.profile[name] || "";
+    label.append(input);
+    fields.append(label);
+  }
+  const prefs = queueState.automation;
+  applicantForm.elements.boards.value = (prefs.boards || []).join(", ");
+  applicantForm.elements.role.value = prefs.role || "";
+  applicantForm.elements.location.value = prefs.location || "";
+  applicantForm.elements.submit.checked = !!prefs.submit;
+  document.getElementById("profileMessage").textContent = "";
+  applicantDialog.showModal();
+};
+document.getElementById("profileClose").onclick = () => applicantDialog.close();
+applicantForm.onsubmit = async event => {
+  event.preventDefault();
+  const fields = applicantForm.elements;
+  const profile = Object.fromEntries(queueState.profile_fields.map(key => [key, fields[key].value]));
+  try {
+    await jobApi("/profile", {method:"PUT", body:JSON.stringify({
+      profile, boards:fields.boards.value.split(",").map(s => s.trim()).filter(Boolean),
+      role:fields.role.value, location:fields.location.value, submit:fields.submit.checked
+    })});
+    applicantDialog.close();
+    await loadApplications();
+    showToast("Application profile saved.");
+  } catch (err) { document.getElementById("profileMessage").textContent = err.message; }
+};
+document.getElementById("discoverJobs").onclick = async event => {
+  const button = event.currentTarget;
+  if (!queueState?.automation.boards?.length) return document.getElementById("applicantOpen").click();
+  button.disabled = true;
+  button.textContent = "Finding openings…";
+  try {
+    const result = await (await jobApi("/discover", {method:"POST"})).json();
+    await loadApplications();
+    showToast(result.added + " new openings." + (result.unavailable.length ? " Unavailable boards: " + result.unavailable.join(", ") : ""));
+  } catch (err) { showToast(err.message); }
+  finally { button.disabled = false; button.textContent = "Find matching openings"; }
+};

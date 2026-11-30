@@ -354,7 +354,8 @@ function openReelPreview(code) {
 function renderJob(job) {
   if (!job) return "";
   const details = [["Location", job.location], ["Work mode", job.work_mode],
-    ["Deadline", job.deadline], ["How to apply", job.how_to_apply]]
+    ["Skills", job.skills], ["Experience", job.experience], ["Pay", job.salary],
+    ["Type", job.employment_type], ["Eligibility", job.eligibility], ["Deadline", job.deadline], ["How to apply", job.how_to_apply]]
     .filter(([, value]) => value)
     .map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join("");
   return `<section class="job-details"><small>Job opportunity</small>

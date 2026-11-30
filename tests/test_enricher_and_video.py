@@ -46,6 +46,16 @@ class EnricherAndVideoTests(unittest.TestCase):
         self.assertFalse(enricher.is_safe_public_url("http://localhost/admin"))
         self.assertFalse(enricher.is_safe_public_url("http://169.254.169.254/latest/meta-data/"))
 
+    def test_natural_query_filters_employer_location_mode_and_skills(self):
+        for code, mode, skill in [("one", "Remote", "Python"), ("two", "Hybrid", "Python"),
+                                  ("three", "Remote", "Figma")]:
+            database.db_save_reel(self.uid, code, "https://instagram.com/reel/" + code, "creator",
+                                  f"Company: Acme | Role: Engineer | Location: Pune\n{mode}\nSkills: {skill}",
+                                  "", "", "", "[]", None, "[]")
+        with patch.object(search, "generate_embedding", return_value=[]):
+            results = search.search_reels(self.uid, "Show me remote Python jobs at Acme in Pune")
+        self.assertEqual([r["reel_id"] for r in results], ["one"])
+
     def test_crawl_url_and_search_attaches_links(self):
         mock_res = MagicMock()
         mock_res.ok = True

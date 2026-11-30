@@ -750,3 +750,26 @@ body {
 .reminder-status dt { color: var(--text-muted); }
 .reminder-status dd { margin: 0; }
 .reminder-status button { margin: 8px 0; }
+#applicantDialog {
+  margin: auto;
+  width: min(38rem, 94vw);
+  max-height: 88vh;
+  padding: clamp(1rem, 4vw, 2rem);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--card-radius);
+  color: var(--text-main);
+}
+#applicantDialog::backdrop { background: rgb(0 0 0 / 70%); }
+#applicantForm, #profileFields { display: grid; gap: .8rem; }
+#applicantForm label { display: grid; gap: .25rem; }
+#applicantForm label:has([type=checkbox]) { display: flex; align-items: baseline; gap: .6rem; }
+#applicantForm :is(input:not([type=checkbox]), textarea) {
+  padding: .6rem;
+  color: inherit;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: .4rem;
+  font: inherit;
+}
+#applicantForm textarea { min-height: 5rem; resize: vertical; }

@@ -21,3 +21,11 @@ class JobDetailsTests(unittest.TestCase):
 
     def test_unrelated_promotion(self):
         self.assertIsNone(job_for_reel({"caption": "Apply now for a travel credit card."}))
+
+    def test_enriches_previously_indexed_opening(self):
+        job = job_for_reel({"job_data": '{"role":"Engineer"}',
+                            "caption": "Remote internship. Skills: Python, SQL\nSalary: INR 20000/month"})
+        self.assertEqual(job["role"], "Engineer")
+        self.assertEqual(job["skills"], "Python, SQL")
+        self.assertEqual(job["salary"], "INR 20000/month")
+        self.assertEqual(job["employment_type"], "internship")

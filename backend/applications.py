@@ -26,6 +26,7 @@ from auth import get_current_user
 from application_store import account_ids, modify, read
 from database import db_get_user_by_id, db_get_user_reels
 from jobs import job_for_reel
+from job_automation import PROFILE_FIELDS, apply_matches, form_answer, import_boards
 
 router = APIRouter(prefix="/api/applications")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -85,12 +86,16 @@ def discover(uid):
 
 def missing(lead, profile):
     return [q for q in lead["questions"] if q["required"] and not
-            (lead["answers"].get(q["label"]) or profile.get(q["label"]))]
+            form_answer(q, lead, profile)]
 
 
 def next_action(lead, profile):
     if lead["status"] != "Open":
         return lead["status"]
+    if lead.get("board_open") is False:
+        return "Posting closed"
+    if lead.get("automation_note"):
+        return lead["automation_note"]
     if not lead["posting"]:
         return "Choose posting"
     pending = missing(lead, profile)
@@ -100,7 +105,7 @@ def next_action(lead, profile):
 
 
 def due_leads(state, day):
-    due = [v for v in state.get("leads", {}).values() if v["status"] == "Open" and v["snooze"] <= day]
+    due = [v for v in state.get("leads", {}).values() if v["status"] == "Open" and v.get("board_open") is not False and v["snooze"] <= day]
     def priority(lead):
         raw = lead["job"].get("deadline", "").strip()
         for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d %B %Y", "%d %b %Y", "%B %d, %Y"):
@@ -142,6 +147,9 @@ def save_questions(uid, key, posting, questions):
 
 def prepare(uid):
     discover(uid)
+    report = import_boards(uid)
+    if report["unavailable"]:
+        modify(uid, lambda s: s.update(sync_note="Could not refresh employer boards: " + ", ".join(report["unavailable"])))
     for item in read(uid)[1].get("leads", {}).values():
         if item["status"] == "Open" and not item["posting"] and not item.get("candidates"):
             company = item["job"].get("company", "")
@@ -161,6 +169,9 @@ def prepare(uid):
                 save_questions(uid, item["id"], item["posting"], load_questions(item["posting"]))
             except requests.RequestException:
                 LOG.info("Posting questions unavailable for account %s", uid)
+
+
+    apply_matches(uid, today(), report["unavailable"])
 
 
 def smtp_ready():
@@ -195,8 +206,9 @@ def snapshot(uid, user):
     return {"enabled": state.get("enabled", False), "email": state.get("email", ""), "smtp_ready": smtp_ready(),
             **reminder_status(state), "digest": state.get("digest", ""),
             "sheet": sheet_id(user), "sheet_note": state.get("sheet_note", ""),
+            "automation": state.get("automation", {}), "profile_fields": PROFILE_FIELDS,
             "profile": profile, "due": len(due_leads(state, today())),
-            "leads": [dict(v, action=next_action(v, profile)) for v in state.get("leads", {}).values()]}
+            "leads": [dict(v, filled_answers={q["label"]: form_answer(q, v, profile) for q in v["questions"]}, action=next_action(v, profile)) for v in state.get("leads", {}).values()]}
 
 
 @router.get("")
@@ -221,6 +233,42 @@ def extension_download(user=Depends(get_current_user)):
             archive.write(folder / name, name)
     return Response(data.getvalue(), media_type="application/zip",
                     headers={"Content-Disposition": "attachment; filename=instaclip-autofill.zip"})
+
+
+class ApplicantSettings(BaseModel):
+    profile: dict[str, str]
+    boards: list[str] = Field(default_factory=list, max_length=5)
+    role: str = Field(default="", max_length=100)
+    location: str = Field(default="", max_length=100)
+    submit: bool = False
+
+
+@router.put("/profile")
+def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
+    boards = list(dict.fromkeys(b.strip().lower() for b in req.boards if b.strip()))
+    if any(not re.fullmatch(r"[a-z0-9_-]{1,80}", b) for b in boards):
+        raise HTTPException(422, "Enter Greenhouse board names, separated by commas.")
+    if boards and not req.role.strip():
+        raise HTTPException(422, "Enter a target role for job discovery.")
+    if req.submit and not boards:
+        raise HTTPException(422, "Select at least one employer board for automatic applications.")
+    if any(k not in PROFILE_FIELDS or len(v) > 30000 for k, v in req.profile.items()):
+        raise HTTPException(422, "Invalid application profile field.")
+    def save(s):
+        profile = s.setdefault("profile", {})
+        for key, value in req.profile.items():
+            if value.strip():
+                profile[key] = value.strip()
+            else:
+                profile.pop(key, None)
+        s["automation"] = dict(boards=boards, role=req.role.strip(), location=req.location.strip(), submit=req.submit)
+    modify(user["id"], save)
+    return {"saved": True}
+
+
+@router.post("/discover")
+def refresh_boards(user=Depends(get_current_user)):
+    return import_boards(user["id"])
 
 
 class Preferences(BaseModel):
@@ -265,6 +313,7 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
         lead = s.get("leads", {}).get(key)
         if not lead:
             raise HTTPException(404, "Application not found.")
+        lead.pop("automation_note", None)
         if req.action == "posting":
             duplicate = next((v for v in s["leads"].values()
                               if v["id"] != key and v["posting"] == value), None)
@@ -275,6 +324,8 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
                 return True
             if lead["posting"] != value:
                 lead.update(posting=value, questions=[], answers={})
+                lead.pop("board", None)
+                lead.pop("board_job", None)
         elif req.action == "answer":
             if not req.label.strip() or not value:
                 raise HTTPException(422, "Enter a question and its answer.")

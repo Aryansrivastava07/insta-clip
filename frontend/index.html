@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=ui-embed-1">
+  <link rel="stylesheet" href="/static/style.css?v=jobs-3">
 </head>
 <body class="dark-theme">
   <!-- AUTH MODAL / OVERLAY -->
@@ -85,7 +85,7 @@
         <div class="search-toolbar">
           <div class="search-box">
             <svg class="search-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-            <input type="text" id="searchInput" aria-label="Search reels" placeholder="Search reels, links, transcripts, or jobs…" oninput="debounceSearch()">
+            <input type="text" id="searchInput" aria-label="Search reels" placeholder="Try: show me remote Python jobs…" oninput="debounceSearch()">
             <button id="clearSearchBtn" class="clear-btn hidden" onclick="clearSearch()">✕</button>
           </div>
           <label class="jobs-only-pill"><input id="jobsOnly" type="checkbox" onchange="clearTimeout(searchTimeout); loadReels()"> <span>Jobs only</span></label>
@@ -97,6 +97,9 @@
           <label>Role<input name="role" placeholder="Any role"></label>
           <label>Location<input name="location" placeholder="Any location"></label>
           <label>Work mode<select name="work_mode"><option value="">Any mode</option><option>Remote</option><option>Hybrid</option><option>On-site</option></select></label>
+          <label>Skill<input name="skills" placeholder="e.g. Python"></label>
+          <label>Experience<input name="experience" placeholder="e.g. fresher"></label>
+          <label>Job type<input name="employment_type" placeholder="e.g. internship"></label>
           <label>Posted from<input type="date" name="posted_from"></label>
           <label>Posted through<input type="date" name="posted_to"></label>
           <div class="filter-actions">
@@ -130,8 +133,12 @@
           <details id="applications" class="applications-panel">
             <summary>Job applications <span id="dueCount"></span></summary>
             <div class="application-body">
+              <div class="filter-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="applicantOpen">Application profile &amp; automation</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="discoverJobs">Find matching openings</button>
+              </div>
               <form id="reminderForm" class="job-filters">
-                <label class="jobs-only"><input type="checkbox" name="enabled"> Enable daily reminders</label>
+                <label class="jobs-only"><input type="checkbox" name="enabled"> Enable nightly job automation and morning reminders</label>
                 <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
                 <button class="btn btn-primary btn-sm">Save reminders</button>
               </form>
@@ -152,6 +159,10 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Download pipeline</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="filedCsv">Download filed applications</button>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="publishSheet">Update Google Sheet</button>
+              </div>
+              <div class="job-filters">
+                <label>Search applications<input id="leadQuery" placeholder="Company, role, location or skill"></label>
+                <label>Status<select id="leadStatus"><option value="">All statuses</option><option>Open</option><option>Filed</option><option>Check confirmation</option><option>Skipped</option></select></label>
               </div>
               <div id="applicationList"></div>
               <details><summary>Set up Greenhouse autofill</summary>
@@ -268,8 +279,23 @@
   <!-- TOAST NOTIFICATION CONTAINER -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js?v=ui-embed-1"></script>
-  <script src="/static/applications.js?v=pwa-tg-2"></script>
+  <dialog id="applicantDialog" aria-labelledby="applicantTitle">
+    <form id="applicantForm">
+      <h2 id="applicantTitle">Application profile</h2>
+      <div id="profileFields"></div>
+      <h3>Job discovery</h3>
+      <label>Greenhouse employer boards<input name="boards" placeholder="e.g. cloudflare, stripe"></label>
+      <small>Use the employer name from its Greenhouse board URL. Enter up to five, separated by commas.</small>
+      <label>Words in the job title<input name="role" placeholder="e.g. software engineer"></label>
+      <label>Location contains<input name="location" placeholder="e.g. Bengaluru or Remote"></label>
+      <label><input type="checkbox" name="submit"> Submit matching hosted Greenhouse applications using my saved answers</label>
+      <p>Enable nightly job automation in Job applications to run at 11 PM India time. The scheduler attempts up to five matching forms per run. Jobs that need more information appear in your queue.</p>
+      <p role="status" id="profileMessage"></p>
+      <div class="filter-actions"><button class="btn btn-primary">Save profile</button><button type="button" class="btn btn-secondary" id="profileClose">Cancel</button></div>
+    </form>
+  </dialog>
+  <script src="/static/app.js?v=jobs-3"></script>
+  <script src="/static/applications.js?v=jobs-3"></script>
   <script src="/static/collector.js?v=pwa-tg-2"></script>
 </body>
 </html>

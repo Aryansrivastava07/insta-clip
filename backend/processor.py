@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -271,7 +272,7 @@ Return a valid JSON object strictly matching this schema:
 Rules:
 - Put any URLs, domains, Linktree/GitHub/application links seen in caption, speech, or video inside "links" (and preserve them in "on_screen_text").
 - If the video and caption lack enough detail to explain the main topic, tool, or job opening, set "search_query" to a concise web search query (e.g. company + role or topic name); otherwise null.
-- For a specific job or internship opening, replace "job" with an object containing any explicitly stated company, role, location, work_mode (Remote, Hybrid or On-site), deadline, and how_to_apply (preferring the direct application URL if found). Omit unknown fields. Use null for non-job content.
+- For a specific job or internship opening, replace "job" with an object containing any explicitly stated company, role, location, work_mode (Remote, Hybrid or On-site), deadline, skills (comma-separated), experience, salary or stipend with currency and period, employment_type, eligibility, and how_to_apply (preferring the direct application URL if found). Omit unknown fields. Use null for non-job content.
 - Only return raw JSON.
 """
 
@@ -335,7 +336,7 @@ Return raw JSON:
   "summary": "Updated 2 to 4 sentence summary incorporating the verified web/link context.",
   "job": null
 }}
-Keep existing job fields and fill missing how_to_apply/location/company/role if found in the crawled links. Use null if not a job opening.
+Keep existing job fields. Add skills, experience, salary, eligibility and application instructions only when the source describes the same employer and opening. Return these as strings. Omit unknowns. Use null if not a job opening.
 """
                 synth = _parse_json_response(_generate_with_model_fallback(client, [synth_prompt]))
                 if synth.get("summary"):
@@ -348,9 +349,6 @@ Keep existing job fields and fill missing how_to_apply/location/company/role if 
         web_notes = _format_crawled_context(pre_pages + new_pages, all_links)
         if web_notes:
             on_screen_text = (on_screen_text + "\n\n" + web_notes).strip() if on_screen_text else web_notes
-
-        if job and not job.get("how_to_apply") and all_links:
-            job["how_to_apply"] = all_links[0]
 
         result = {
             "summary": summary or caption[:250] or f"Instagram Reel from @{creator or 'creator'}",
@@ -410,11 +408,15 @@ def generate_embedding(text: str, gemini_api_key: Optional[str] = None) -> List[
             except Exception:
                 continue
 
+    return fallback_embedding(text)
+
+
+def fallback_embedding(text: str) -> List[float]:
     dim = 128
     vec = [0.0] * dim
     words = re.findall(r"\w+", text.lower())
     for w in words:
-        idx = hash(w) % dim
+        idx = hashlib.blake2s(w.encode(), digest_size=2).digest()[0] % dim
         vec[idx] += 1.0
 
     norm = math.sqrt(sum(x * x for x in vec))

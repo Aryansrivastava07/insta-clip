@@ -271,7 +271,7 @@ def index_shared_content(
                 ai_data["job"] = job_guess
 
         full_text = f"shared {combined} {ai_data['summary']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
-        emb = generate_embedding(full_text, user.get("gemini_api_key"))
+        emb = generate_embedding(json.dumps(ai_data.get("job") or {}, ensure_ascii=False) + " " + full_text, user.get("gemini_api_key"))
         success = db_save_reel(
             user_id=user_id,
             reel_id=reel_id,
@@ -366,7 +366,7 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
 
     # Step 3: Embeddings
     full_text = f"{creator} {caption} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
-    emb = generate_embedding(full_text, gemini_key)
+    emb = generate_embedding(json.dumps(ai_data.get("job") or {}, ensure_ascii=False) + " " + full_text, gemini_key)
 
     # Step 4: Persist in Prisma / SQLite
     return db_save_reel(
@@ -494,6 +494,9 @@ def list_reels(
     role: str = "",
     location: str = "",
     work_mode: str = "",
+    skills: str = "",
+    experience: str = "",
+    employment_type: str = "",
     posted_from: Optional[date] = None,
     posted_to: Optional[date] = None,
     user: dict = Depends(get_current_user)
@@ -509,7 +512,8 @@ def list_reels(
         jobs_only=jobs_only,
         posted_from=posted_from.isoformat() if posted_from else None,
         posted_to=posted_to.isoformat() if posted_to else None,
-        job_filters={"company": company, "role": role, "location": location, "work_mode": work_mode}
+        job_filters={"company": company, "role": role, "location": location, "work_mode": work_mode,
+                     "skills": skills, "experience": experience, "employment_type": employment_type}
     )
     return {"results": results, "total": len(results)}
 

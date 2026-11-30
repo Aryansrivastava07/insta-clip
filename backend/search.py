@@ -1,10 +1,11 @@
 import json
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 from database import db_get_user_reels, USE_PRISMA, get_sqlite_conn
 from enricher import extract_urls
-from processor import generate_embedding
+from processor import generate_embedding, fallback_embedding
 from jobs import job_for_reel
 
 
@@ -53,6 +54,32 @@ def search_reels(
     2. Keyword relevance (BM25 for SQLite, term matching for Prisma)
     """
     filters = {k: v.strip().casefold() for k, v in (job_filters or {}).items() if v.strip()}
+    context = query.casefold()
+    job_intent = bool(re.search(r"\b(jobs?|roles?|vacancies|internships?|openings?)\b", context))
+    period = re.search(r"\b(?:posted\s+)?(?:in (?:the )?)?(last (\d{1,3}) days?|this week|today)\b", context)
+    if period:
+        day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        offset = max(0, int(period[2]) - 1) if period[2] else day.weekday() if period[1] == "this week" else 0
+        posted_from = max(posted_from or "", (day - timedelta(days=offset)).isoformat())
+        posted_to = min(posted_to or day.isoformat(), day.isoformat())
+        context = context[:period.start()] + " " + context[period.end():]
+    if job_intent:
+        jobs_only = True
+        for phrase, mode in (("work from home", "remote"), ("remote", "remote"), ("hybrid", "hybrid"), ("on-site", "on-site")):
+            if re.search(r"\b" + phrase + r"\b", query, re.I):
+                filters.setdefault("work_mode", mode)
+                context = re.sub(r"\b" + phrase + r"\b", " ", context)
+                break
+        # These qualifiers apply to structured job fields. Leave topic words for semantic ranking.
+        location = re.search(r"\bin ([\w -]+?)(?=\s+(?:at|with|from|posted|requiring|last|this)\b|[?.!,]|$)", context)
+        if location and location[1].strip():
+            filters.setdefault("location", location[1].strip())
+            context = context[:location.start()] + " " + context[location.end():]
+        employer = re.search(r"\bat ([\w &.-]+?)(?=\s+(?:with|from|posted|requiring|last|this)\b|[?!,]|$)", context)
+        if employer and employer[1].strip():
+            filters.setdefault("company", employer[1].strip(" ."))
+            context = context[:employer.start()] + " " + context[employer.end():]
+    words = re.findall(r"[\w+#.-]+", context)
     rows = []
     for row in db_get_user_reels(user_id, tag_filter):
         posted = row.get("posted_on")
@@ -86,7 +113,10 @@ def search_reels(
             results.append(_attach_links(item))
         return results
 
-    query_terms = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 1]
+    filler = set("show me find the for in that which reels reel about with my saved of and are a an jobs job roles openings please".split())
+    query_terms = [w.rstrip(".") for w in words if w not in filler]
+    if not query_terms:
+        return search_reels(user_id, "", tag_filter, gemini_api_key, limit, jobs_only, filters, posted_from, posted_to)
     fts_scores = {}
 
     # SQLite FTS5 optimization if available
@@ -124,14 +154,17 @@ def search_reels(
         if raw_emb:
             try:
                 emb = json.loads(raw_emb) if isinstance(raw_emb, str) else raw_emb
+                if len(query_vector) == len(emb) == 128:
+                    # Older fallback vectors used a process-specific hash seed.
+                    emb = fallback_embedding(" ".join(str(r.get(k) or "") for k in ("summary", "caption", "job", "transcript", "on_screen_text", "tags")))
                 sem_score = cosine_similarity(query_vector, emb)
             except Exception:
                 sem_score = 0.0
 
-        if row_id in fts_scores:
+        if row_id in fts_scores and not r.get("job"):
             kw_score = fts_scores[row_id]
         else:
-            combined_text = f"{r.get('creator_username', '')} {r.get('caption', '')} {r.get('summary', '')} {r.get('transcript', '')} {r.get('on_screen_text', '')} {r.get('tags', '')}"
+            combined_text = f"{r.get('creator_username', '')} {r.get('caption', '')} {r.get('summary', '')} {r.get('transcript', '')} {r.get('on_screen_text', '')} {r.get('tags', '')} {json.dumps(r.get('job') or {}, ensure_ascii=False)}"
             kw_score = compute_keyword_match_score(combined_text, query_terms)
 
         # Hybrid weighting: 65% Semantic, 35% Exact Keyword
@@ -144,6 +177,8 @@ def search_reels(
             except Exception:
                 pass
         item.pop("embedding", None)
+        if kw_score == 0 and (len(query_vector or []) == 128 or sem_score < 0.4):
+            continue
         item["score"] = round(combined_score, 4)
         item["semantic_score"] = round(sem_score, 4)
         item["keyword_score"] = round(kw_score, 4)

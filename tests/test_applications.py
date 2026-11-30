@@ -10,9 +10,56 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import database
 import application_store as store
 import applications as jobs
+import job_automation as automation
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_board_import_profile_and_single_submission(self):
+        jobs.save_profile(jobs.ApplicantSettings(profile={"First Name": "Asha"}, boards=["acme"],
+                          role="designer", location="remote", submit=True), self.user)
+        response = Mock()
+        response.json.return_value = {"jobs": [
+            {"id": 991, "title": "Product Designer", "location": {"name": "Remote"}},
+            {"id": 992, "title": "Designer", "location": {"name": "London"}}]}
+        with patch.object(automation.requests, "get", return_value=response):
+            self.assertEqual(automation.import_boards(self.uid)["added"], 1)
+            self.assertEqual(automation.import_boards(self.uid)["added"], 0)
+        key = "gh-acme-991"
+        question = {"label": "Given name", "name": "first_name", "required": True}
+        store.modify(self.uid, lambda s: s["leads"][key].update(questions=[question]))
+        def submit(lead, profile, claim):
+            self.assertEqual(automation.form_answer(question, lead, profile), "Asha")
+            self.assertTrue(claim())
+            self.assertFalse(claim())
+            return "confirmed"
+        with patch.object(automation, "submit_form", side_effect=submit) as send:
+            automation.apply_matches(self.uid, "2026-11-30")
+            send.assert_not_called()
+            store.modify(self.uid, lambda s: s.update(enabled=True))
+            automation.apply_matches(self.uid, "2026-11-30")
+            automation.apply_matches(self.uid, "2026-11-30")
+            send.assert_called_once()
+        self.assertEqual(store.read(self.uid)[1]["leads"][key]["status"], "Filed")
+
+    def test_uncertain_submission_and_missing_answers(self):
+        key = self.key
+        def setup(s):
+            s.update(enabled=True, automation={"boards":["acme"], "role":"designer", "submit":True})
+            s["leads"][key].update(board="acme", board_open=True, board_job={"role":"Designer"},
+                                   questions=[{"label":"Email", "required":True}])
+        store.modify(self.uid, setup)
+        def uncertain(lead, profile, claim):
+            self.assertTrue(claim())
+            raise TimeoutError()
+        with patch.object(automation, "submit_form", side_effect=uncertain) as send:
+            automation.apply_matches(self.uid, jobs.today())
+            send.assert_not_called()
+            store.modify(self.uid, lambda s: s.update(profile={"Email":"me@example.org"}))
+            automation.apply_matches(self.uid, jobs.today())
+            automation.apply_matches(self.uid, jobs.today())
+            send.assert_called_once()
+        self.assertEqual(store.read(self.uid)[1]["leads"][key]["status"], "Check confirmation")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
