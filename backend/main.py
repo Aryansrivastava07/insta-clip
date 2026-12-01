@@ -340,7 +340,7 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
 
     # Step 1: Download media & metadata via yt-dlp (+ embed/oEmbed fallback)
     cached = cached_video(reel_id)
-    need_meta = not cached or not retry_transcript or creator in ("unknown", "") or not caption
+    need_meta = not cached or not retry_transcript
     meta = extract_reel_metadata_and_video(reel_url, session_id=session_id) if need_meta else {}
     fresh_video = meta.get("video_path")
     video = fresh_video or cached
@@ -548,7 +548,11 @@ def retry_transcript(reel_id: str, user: dict = Depends(get_current_user)):
     if not process_and_save_reel(user["id"], reel, user.get("gemini_api_key"), user.get("ig_session_id"),
                                  retry_transcript=True):
         raise HTTPException(status_code=500, detail="Could not save the transcript.")
-    return {"status": "success"}
+    saved = next((r for r in db_get_user_reels(user["id"]) if r["reel_id"] == reel_id), None)
+    if saved is None:
+        raise HTTPException(404, "Reel no longer in your collection.")
+    missing = [field for field in ("transcript", "on_screen_text") if not usable_text(saved.get(field))]
+    return {"status": "partial" if missing else "success", "missing": missing}
 
 
 @app.post("/api/reels/{reel_id}/media-text")

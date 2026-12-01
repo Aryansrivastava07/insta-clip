@@ -169,7 +169,8 @@ def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
     links: List[str] = []
 
     try:
-        res = requests.get(embed_url, headers={"User-Agent": USER_AGENT}, timeout=8)
+        # The desktop browser variant can return a login shell for a public embed.
+        res = requests.get(embed_url, timeout=8)
         if res.ok and isinstance(res.text, str):
             parser = _TextExtractor(embed_url)
             parser.feed(res.text)

@@ -5,12 +5,14 @@ import os
 import re
 import shutil
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yt_dlp
+import requests
 from google import genai
 from google.genai import types
 
@@ -18,6 +20,7 @@ from enricher import (
     crawl_url,
     extract_urls,
     fetch_instagram_embed_context,
+    is_safe_public_url,
     search_and_crawl_web,
 )
 
@@ -97,6 +100,30 @@ def get_or_download_stream_video(reel_id: str, reel_url: str, session_id: Option
     return None
 
 
+def _download_embed_video(url, target):
+    host = urlsplit(url).hostname or ""
+    if not (url.startswith("https://") and host.endswith((".cdninstagram.com", ".fbcdn.net"))
+            and is_safe_public_url(url)):
+        return False
+    limit = 64 * 1024 * 1024
+    try:
+        with requests.get(url, stream=True, allow_redirects=False, timeout=20) as response:
+            if response.status_code != 200:
+                return False
+            with target.open("wb") as out:
+                for chunk in response.iter_content(65536):
+                    if out.tell() + len(chunk) > limit:
+                        raise ValueError("Media exceeds size limit")
+                    out.write(chunk)
+            with target.open("rb") as src:
+                if src.read(12)[4:8] != b"ftyp":
+                    raise ValueError("Expected MP4 video")
+        return True
+    except (OSError, ValueError, requests.RequestException):
+        target.unlink(missing_ok=True)
+        return False
+
+
 def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = None, download: bool = True) -> Dict[str, Any]:
     """
     Attempts to download reel media and metadata via yt-dlp, falling back to
@@ -167,30 +194,10 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
             if embed_ctx.get("links"):
                 result["links"] = embed_ctx["links"]
             if not result["video_path"] and embed_ctx.get("video_url"):
-                try:
-                    import requests as _req
-                    from enricher import USER_AGENT, is_safe_public_url
-                    vurl = str(embed_ctx["video_url"])
-                    if is_safe_public_url(vurl):
-                        vr = _req.get(vurl, headers={"User-Agent": USER_AGENT}, timeout=20, stream=True)
-                        if vr.ok:
-                            target = TEMP_DIR / f"reel_{timestamp}.mp4"
-                            size = 0
-                            with target.open("wb") as out:
-                                for chunk in vr.iter_content(chunk_size=65536):
-                                    if not chunk:
-                                        continue
-                                    size += len(chunk)
-                                    if size > 64 * 1024 * 1024:
-                                        break
-                                    out.write(chunk)
-                            if target.exists() and target.stat().st_size > 1024 and size <= 64 * 1024 * 1024:
-                                result["video_path"] = str(target)
-                                result["success"] = True
-                            elif target.exists():
-                                target.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                target = TEMP_DIR / f"reel_{timestamp}.mp4"
+                if _download_embed_video(str(embed_ctx["video_url"]), target):
+                    result["video_path"] = str(target)
+                    result["success"] = True
 
     return result
 

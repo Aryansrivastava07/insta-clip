@@ -10,8 +10,10 @@ def run(task):
     from application_store import account_ids, read
     from applications import IST, tick, process_test_email
     from database import db_get_user_by_id
-    from main import sync_inbox
     from fastapi import HTTPException
+    def sync_inbox(*, user):
+        from main import sync_inbox as sync
+        return sync(user=user)
 
     failures = 0
     enabled = 0
@@ -28,6 +30,12 @@ def run(task):
             if task != "test-email" and state.get("enabled"):
                 enabled += 1
                 tick(db_get_user_by_id(uid), now, sync_inbox, task=task)
+                if task == "morning":
+                    status = read(uid)[1]
+                    if status.get("morning_run", {}).get("done") != now.date().isoformat():
+                        print(f"Account {uid}: morning slot is still pending. Check the next retry.")
+                        raise RuntimeError("Morning slot still pending")
+                    print(f"Account {uid}: {status.get('delivery') or 'Morning slot completed.'}")
         except Exception as error:
             failures += 1
             if isinstance(error, HTTPException) and error.status_code == 423:

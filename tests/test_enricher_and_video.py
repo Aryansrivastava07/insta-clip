@@ -180,8 +180,19 @@ class EnricherAndVideoTests(unittest.TestCase):
             ok=True,
             json=lambda: {"title": "BMW MASS HIRING ALERT", "author_name": "nn__nitish", "thumbnail_url": "https://cdn.example.com/t.jpg"},
         )
-        with patch.object(enricher.requests, "get", side_effect=[embed_resp, oembed_resp]):
+        with patch.object(enricher.requests, "get", side_effect=[embed_resp, oembed_resp]) as fetch:
             ctx = enricher.fetch_instagram_embed_context("https://www.instagram.com/reel/Df935_ehwH6/")
+        self.assertNotIn("User-Agent", fetch.call_args_list[0].kwargs.get("headers", {}))
         self.assertEqual(ctx["creator"], "nn__nitish")
         self.assertEqual(ctx["video_url"], "https://cdn.example.com/clip.mp4?a=1&b=2")
         self.assertEqual(ctx["thumbnail"], "https://cdn.example.com/t.jpg")
+
+    def test_download_rejects_html_returned_in_place_of_media(self):
+        target = self.tmp_dir / "reel.mp4"
+        response = MagicMock(status_code=200)
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [b"<html>Sign in to Instagram</html>"]
+        with patch.object(processor, "is_safe_public_url", return_value=True), \
+             patch.object(processor.requests, "get", return_value=response):
+            self.assertFalse(processor._download_embed_video("https://media.cdninstagram.com/reel", target))
+        self.assertFalse(target.exists())

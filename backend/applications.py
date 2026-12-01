@@ -408,6 +408,11 @@ def preferences(req: Preferences, user=Depends(get_current_user)):
                      else "Instagram inbox sync paused. Reminders use saved jobs.")
         if email != s.get("email"):
             s.pop("test_email", None)
+            # A dashboard-only digest can still be emailed by today's catch-up run.
+            day = today()
+            if (email and not s.get("email") and s.get("morning_run", {}).get("done") == day
+                    and s.get("delivery") == f"Morning digest ready in InstaClip for {day}."):
+                s.pop("morning_run")
         s.update(enabled=req.enabled, email=email)
     modify(user["id"], save)
     return {"saved": True}
@@ -533,6 +538,11 @@ def publish(user=Depends(get_current_user)):
 
 
 def send_email(address, body, date_key, uid, *, html=None, subject="Your InstaClip job reminders"):
+    missing = [key for key in ("SMTP_HOST", "SMTP_FROM") if not os.getenv(key)]
+    if os.getenv("SMTP_USER") and not os.getenv("SMTP_PASSWORD"):
+        missing.append("SMTP_PASSWORD")
+    if missing:
+        raise ValueError("Missing reminder runner settings: " + ", ".join(missing))
     msg = EmailMessage()
     msg["From"] = os.environ["SMTP_FROM"]
     msg["To"] = address
@@ -544,7 +554,8 @@ def send_email(address, body, date_key, uid, *, html=None, subject="Your InstaCl
     context = ssl.create_default_context()
     port = int(os.getenv("SMTP_PORT", "587"))
     connection = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
-    with connection(os.environ["SMTP_HOST"], port, timeout=20) as smtp:
+    tls_options = {"context": context} if port == 465 else {}
+    with connection(os.environ["SMTP_HOST"], port, timeout=20, **tls_options) as smtp:
         if port != 465:
             smtp.starttls(context=context)
         if os.getenv("SMTP_USER"):
@@ -721,8 +732,17 @@ def tick(user, now, sync, task=None):
         if state.get("email"):
             try:
                 send_email(state["email"], body, day.isoformat(), uid, html=html)
-            except Exception:
-                modify(uid, lambda s: s.update(delivery="Email delivery failed. A retry is pending."))
+            except Exception as exc:
+                if isinstance(exc, ValueError) and str(exc).startswith("Missing reminder runner settings:"):
+                    detail = str(exc)
+                elif isinstance(exc, smtplib.SMTPAuthenticationError):
+                    detail = "The mail server rejected the sender login."
+                elif isinstance(exc, smtplib.SMTPRecipientsRefused):
+                    detail = "The mail server rejected the saved recipient."
+                else:
+                    detail = f"The mail transport reported {type(exc).__name__}."
+                LOG.error("Morning email for account %s failed. %s", uid, detail)
+                modify(uid, lambda s: s.update(delivery=f"Email delivery failed. {detail} A retry is pending."))
                 raise
             modify(uid, lambda s: s.update(last_email_at=datetime.now(IST).isoformat(), last_email_kind="Digest",
                                            delivery=f"Email sent on {day}."))

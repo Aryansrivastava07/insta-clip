@@ -377,7 +377,12 @@ async function retryTranscript(button) {
     await loadReels();
     loadTags();
     loadApplications();
-    showToast("Reel analysis & web context updated.");
+    if (result.missing?.length) {
+      const fields = result.missing.map(field => field === "transcript" ? "speech" : "on-screen text");
+      showToast(`Still missing ${fields.join(" and ")}. Choose Read original MP4 to retry with the video file.`);
+    } else {
+      showToast("Reel analysis updated.");
+    }
   } catch (err) {
     showToast(err.message);
   } finally {

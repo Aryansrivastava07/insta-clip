@@ -5,6 +5,7 @@ on:
     - cron: "30 17 * * *" # 23:00 IST
     - cron: "30 3 * * *"  # 09:00 IST
     - cron: "57 3 * * *"  # Retry failed morning deliveries
+    - cron: "41 5 * * *"  # 11:11 IST catch-up after a stalled runner's lease expires
   workflow_dispatch:
     inputs:
       task:
@@ -41,7 +42,11 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install Python dependencies
+        if: env.TASK == 'nightly'
         run: python -m pip install -r requirements.txt
+      - name: Install reminder dependencies
+        if: env.TASK != 'nightly'
+        run: python -m pip install fastapi requests pyjwt prisma google-auth
       - name: Generate database client
         run: python -m prisma generate
         env:

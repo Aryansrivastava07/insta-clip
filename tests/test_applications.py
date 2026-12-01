@@ -15,6 +15,17 @@ import job_crawler as crawler
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_first_recipient_can_receive_dashboard_only_digest(self):
+        now = datetime.now(jobs.IST)
+        store.modify(self.uid, lambda s: s.update(enabled=True))
+        with patch.object(jobs, "smtp_ready", return_value=True), patch.object(jobs, "send_email") as send:
+            jobs.tick(self.user, now, None, task="morning")
+            send.assert_not_called()
+            jobs.preferences(jobs.Preferences(enabled=True, email="test@example.org"), self.user)
+            jobs.tick(self.user, now, None, task="morning")
+            jobs.tick(self.user, now, None, task="morning")
+            send.assert_called_once()
+
     def test_board_import_profile_and_single_submission(self):
         jobs.save_profile(jobs.ApplicantSettings(profile={"First Name": "Asha"}, boards=["acme"],
                           role="designer", location="remote", submit=True), self.user)
