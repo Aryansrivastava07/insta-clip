@@ -196,3 +196,23 @@ class EnricherAndVideoTests(unittest.TestCase):
              patch.object(processor.requests, "get", return_value=response):
             self.assertFalse(processor._download_embed_video("https://media.cdninstagram.com/reel", target))
         self.assertFalse(target.exists())
+
+    def test_search_parses_reordered_attributes_and_keeps_page_evidence(self):
+        results = MagicMock(ok=True, url="https://html.duckduckgo.com/html/",
+                            text="<a href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fjobs' class='result__a'>Jobs</a>")
+        page = {"title": "Jobs", "url": "https://example.org/jobs", "description": "Careers",
+                "snippet": "Applications close on Friday."}
+        with patch.object(enricher.requests, "get", return_value=results), \
+             patch.object(enricher, "is_safe_public_url", return_value=True), \
+             patch.object(enricher, "crawl_url", return_value=page) as crawl:
+            pages = enricher.search_and_crawl_web("engineering jobs")
+        crawl.assert_called_once_with(page["url"], max_chars=1500)
+        self.assertIn(page["snippet"], processor._format_crawled_context(pages, []))
+
+    def test_video_versions_in_embed_can_supply_missing_mp4(self):
+        source = 'https://media.cdninstagram.com/clip.mp4?x=1&y=2'
+        html = '{"video_versions": [{"width": 720, "url": "' + source.replace("&", "&amp;") + '"}]}'
+        with patch.object(enricher.requests, "get", side_effect=[
+            MagicMock(ok=True, text=html), MagicMock(ok=True, json=lambda: {"title": "Demo", "author_name": "creator"})
+        ]):
+            self.assertEqual(enricher.fetch_instagram_embed_context("https://instagram.com/reel/demo/")["video_url"], source)

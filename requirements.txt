@@ -8,6 +8,8 @@ bcrypt>=4.1.0
 pyjwt>=2.8.0
 yt-dlp>=2024.8.0
 pywhispercpp==1.5.1
+imageio-ffmpeg>=0.6
+numpy
 tesserocr==2.13.0
 Pillow>=10
 google-genai>=1.0.0

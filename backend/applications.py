@@ -209,11 +209,13 @@ def import_forum_jobs(uid, resolve_links=True):
         added = 0
         for item in report["jobs"]:
             posting = normalize_gh_url(item["posting"])
+            key = "forum-" + hashlib.sha1(posting.encode()).hexdigest()[:12]
+            if key in leads and item.get("excerpt"):
+                leads[key]["excerpt"] = item["excerpt"]
             job = item["job"]
             role_key = (job.get("company", "").casefold().strip(), job.get("role", "").casefold().strip())
             if posting in existing_urls or role_key in existing_roles:
                 continue
-            key = "forum-" + hashlib.sha1(posting.encode()).hexdigest()[:12]
             if key in leads:
                 continue
             lead = {
@@ -221,6 +223,7 @@ def import_forum_jobs(uid, resolve_links=True):
                 "sources": {},
                 "forum": item["forum"],
                 "forum_url": item["forum_url"],
+                "excerpt": item.get("excerpt", ""),
                 "discovered_by": "forum",
                 "posting": posting,
                 "status": "Open",

@@ -47,6 +47,7 @@ from processor import (
     cache_stream_video,
     cached_video,
     get_or_download_stream_video,
+    MediaCertificateError,
     _enrich_with_web,
     _format_crawled_context,
 )
@@ -266,7 +267,7 @@ def index_shared_content(
             summary_text = (
                 f"{gh_job.get('role', '')} at {gh_job.get('company', '')}".strip(" at")
                 if gh_job
-                else ((pages[0].get("description") or pages[0].get("title"))[:250] if pages else combined[:250])
+                else ((pages[0].get("description") or pages[0].get("snippet") or pages[0].get("title") or combined)[:250] if pages else combined[:250])
             )
             ai_data = {
                 "summary": summary_text,
@@ -363,10 +364,14 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
                 reel_url=reel_url,
                 caption=caption,
                 creator=creator,
-                video_path=video
+                video_path=video,
+                source_links=meta.get("links"),
             )
         else:
-            urls, pages = _enrich_with_web(caption, creator, [], need_web_search=len((caption or "").strip()) < 140)
+            local = extract_missing(video) if video else {}
+            seeds = list(meta.get("links") or []) + [v for v in local.values() if not v.startswith(
+                ("No audio track", "No audible", "No readable", "No speech detected"))]
+            urls, pages = _enrich_with_web(caption, creator, seeds, need_web_search=len(caption.strip()) < 140)
             web_notes = _format_crawled_context(pages, urls)
             summary_parts = [caption[:240]] if caption else [f"Instagram Reel from @{creator}"]
             if pages and pages[0].get("description"):
@@ -375,8 +380,8 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
                 summary_parts.append(pages[0]["title"][:160])
             ai_data = {
                 "summary": " — ".join(p for p in summary_parts if p),
-                "transcript": "Connect your Gemini API key in Settings for automatic speech-to-text transcription.",
-                "on_screen_text": web_notes or "Add your Gemini API key in Settings to extract on-screen text and notes.",
+                "transcript": local.get("transcript", ""),
+                "on_screen_text": local.get("on_screen_text", ""),
                 "tags": ["reel", "instagram", creator.lower()],
             }
             job_guess = job_for_reel({"caption": caption, "on_screen_text": web_notes})
@@ -388,12 +393,11 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
         ai_fallback = bool(ai_data.pop("_fallback", False))
         if not (gemini_key or os.environ.get("GEMINI_API_KEY")):
             notes = web_notes
-            ai_data["transcript"] = ai_data["on_screen_text"] = ""
         elif not video:
             ai_data["on_screen_text"] = ""
         speech_missing = not usable_text(ai_data["transcript"])
         screen_missing = not usable_text(ai_data["on_screen_text"])
-        recovered = extract_missing(video, speech=speech_missing, screen=screen_missing) if video and (speech_missing or screen_missing) else {}
+        recovered = extract_missing(video, speech=speech_missing, screen=screen_missing) if video and (gemini_key or os.environ.get("GEMINI_API_KEY")) and (speech_missing or screen_missing) else {}
         ai_data.update(recovered)
         if video_analyzed and not ai_fallback:
             if not usable_text(ai_data["transcript"]):
@@ -404,7 +408,7 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
             (meta.get("description") and meta["description"] != (reel_info.get("caption") or ""))
             or (meta.get("uploader") and meta["uploader"] != (reel_info.get("creator_username") or ""))
         )
-        if retry_transcript and not any(usable_text(ai_data[k]) for k in ("transcript", "on_screen_text")) and not metadata_recovered:
+        if retry_transcript and not any(usable_text(ai_data[k]) for k in ("transcript", "on_screen_text")) and not (metadata_recovered or notes):
             raise HTTPException(422, "Could not read the saved video. Attach the original MP4 to extract speech and screen text." if not video else
                                 "Speech and screen extraction failed. Check the server media tools or attach another copy.")
         for field in ("transcript", "on_screen_text"):
@@ -414,6 +418,11 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
             elif not usable_text(ai_data[field]):
                 name = "Transcript" if field == "transcript" else "On-screen text"
                 ai_data[field] = name + (" unavailable (video download failed)." if not video else " unavailable (media extraction failed).")
+        old_screen, separator, old_notes = (reel_info.get("on_screen_text") or "").partition("\n\nRelated web context:\n")
+        if separator:
+            if ai_data["on_screen_text"] == reel_info.get("on_screen_text"):
+                ai_data["on_screen_text"] = old_screen
+            notes = notes or old_notes
         if notes and notes not in ai_data["on_screen_text"]:
             ai_data["on_screen_text"] += "\n\nRelated web context:\n" + notes
 
@@ -443,7 +452,7 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
                     pass
             return saved
         return db_update_media_text(user_id, reel_id, {k: ai_data[k] for k in ("transcript", "on_screen_text")
-                                                     if usable_text(ai_data[k])})
+                                                     if usable_text(ai_data[k]) or (k == "on_screen_text" and notes)})
 
     # Step 3: Embeddings
     full_text = f"{creator} {caption} {ai_data['summary']} {ai_data['transcript']} {ai_data['on_screen_text']} {' '.join(ai_data['tags'])}"
@@ -532,9 +541,12 @@ def stream_reel_video(
     reel = next((r for r in db_get_user_reels(user["id"]) if r["reel_id"] == reel_id), None)
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-    video_file = get_or_download_stream_video(reel_id, reel["reel_url"], session_id=user.get("ig_session_id"))
+    try:
+        video_file = get_or_download_stream_video(reel_id, reel["reel_url"], session_id=user.get("ig_session_id"))
+    except MediaCertificateError as exc:
+        raise HTTPException(502, str(exc)) from None
     if not video_file or not video_file.exists():
-        raise HTTPException(status_code=404, detail="Video stream unavailable")
+        raise HTTPException(status_code=404, detail="Instagram did not return this video. Use Read original MP4 to add a copy.")
     return FileResponse(video_file, media_type="video/mp4")
 
 
@@ -591,15 +603,19 @@ async def recover_from_mp4(reel_id: str, request: Request, user: dict = Depends(
                 notes = ai_data.pop("web_notes", "") or ""
                 video_analyzed = bool(ai_data.pop("video_analyzed", False))
                 ai_fallback = bool(ai_data.pop("_fallback", False))
+                speech_missing = not usable_text(ai_data["transcript"])
+                screen_missing = not usable_text(ai_data["on_screen_text"])
+                if speech_missing or screen_missing:
+                    ai_data.update(extract_missing(path, speech=speech_missing, screen=screen_missing))
                 if video_analyzed and not ai_fallback:
                     if not usable_text(ai_data["transcript"]):
                         ai_data["transcript"] = "No spoken dialogue detected."
                     if not usable_text(ai_data["on_screen_text"]):
                         ai_data["on_screen_text"] = "No readable on-screen text detected."
-                speech_missing = not usable_text(ai_data["transcript"])
-                screen_missing = not usable_text(ai_data["on_screen_text"])
-                if speech_missing or screen_missing:
-                    ai_data.update(extract_missing(path, speech=speech_missing, screen=screen_missing))
+                for field in ("transcript", "on_screen_text"):
+                    if usable_text(reel.get(field)) and (not usable_text(ai_data.get(field)) or ai_data[field].startswith(
+                            ("No audio track", "No audible", "No readable", "No speech detected", "No spoken dialogue"))):
+                        ai_data[field] = reel[field]
                 if notes and notes not in ai_data.get("on_screen_text", ""):
                     ai_data["on_screen_text"] = (ai_data.get("on_screen_text", "") + "\n\nRelated web context:\n" + notes).strip()
                 if not ai_fallback:

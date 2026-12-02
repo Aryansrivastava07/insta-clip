@@ -7,6 +7,8 @@ import shutil
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
+from http.cookiejar import Cookie
+from http.cookies import SimpleCookie
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -27,6 +29,10 @@ from enricher import (
 TEMP_DIR = Path(__file__).resolve().parent.parent / "data" / "temp_media"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 HANDLE_RE = re.compile(r"^[A-Za-z0-9_.]{1,64}$")
+
+
+class MediaCertificateError(Exception):
+    pass
 
 
 def post_date(timestamp=None, upload_date=None):
@@ -66,12 +72,16 @@ def cache_stream_video(reel_id: str, video_path: Optional[str]) -> Optional[Path
     if not re.fullmatch(r"[A-Za-z0-9_-]+", reel_id):
         return None
     target = TEMP_DIR / f"stream_{reel_id}.mp4"
+    staging = TEMP_DIR / f"{uuid4().hex}.tmp"
     try:
-        shutil.copy2(video_path, target)
+        shutil.copyfile(video_path, staging)
+        staging.replace(target)
         _prune_stream_cache()
         return target
     except OSError:
         return None
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def cached_video(reel_id):
@@ -90,6 +100,8 @@ def get_or_download_stream_video(reel_id: str, reel_url: str, session_id: Option
         return cached
     meta = extract_reel_metadata_and_video(reel_url, session_id=session_id, download=True)
     vp = meta.get("video_path")
+    if not vp and meta.get("certificate_error"):
+        raise MediaCertificateError("The server could not verify Instagram's TLS certificate. Check the server's trusted certificates or use Read original MP4.")
     if vp and os.path.exists(vp):
         saved = cache_stream_video(reel_id, vp)
         try:
@@ -133,7 +145,7 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
     out_template = str(TEMP_DIR / f"reel_{timestamp}.%(ext)s")
 
     ydl_opts = {
-        "format": ("bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" if shutil.which("ffmpeg") else "best[ext=mp4]/best"),
+        "format": "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]" if shutil.which("ffmpeg") else "best[ext=mp4]",
         "merge_output_format": "mp4",
         "outtmpl": out_template,
         "quiet": True,
@@ -141,14 +153,6 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
         "socket_timeout": 15,
         "noplaylist": True,
     }
-
-    if session_id:
-        clean_cookie = session_id.strip()
-        cookie_val = clean_cookie if not clean_cookie.startswith("sessionid=") else clean_cookie.replace("sessionid=", "").rstrip(";")
-        ydl_opts["http_headers"] = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "Cookie": f"sessionid={cookie_val};",
-        }
 
     result = {
         "success": False,
@@ -161,14 +165,21 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            if session_id:
+                cookies = SimpleCookie()
+                cookies.load(session_id if "sessionid=" in session_id else "sessionid=" + session_id.strip())
+                if "sessionid" in cookies:
+                    ydl.cookiejar.set_cookie(Cookie(0, "sessionid", cookies["sessionid"].value, None, False,
+                                                    ".instagram.com", True, True, "/", True, True,
+                                                    None, True, None, None, {}))
             info = ydl.extract_info(reel_url, download=download)
             posted_on = post_date(info.get("timestamp"), info.get("upload_date"))
             if not download:
                 return {"posted_on": posted_on}
             video_file = ydl.prepare_filename(info)
             if not os.path.exists(video_file):
-                candidates = [p for p in TEMP_DIR.glob(f"reel_{timestamp}.*") if p.suffix in {".mp4", ".mov", ".webm", ".mkv"}]
-                video_file = str(candidates[0]) if candidates else None
+                merged = TEMP_DIR / f"reel_{timestamp}.mp4"
+                video_file = str(merged) if merged.is_file() else None
 
             result.update({
                 "success": True,
@@ -181,6 +192,8 @@ def extract_reel_metadata_and_video(reel_url: str, session_id: Optional[str] = N
             })
     except Exception as e:
         result["error"] = str(e)
+        result["certificate_error"] = any(message in str(e).lower() for message in (
+            "certificate_verify_failed", "certificate verify failed", "not trusted by the trust provider"))
 
     if download and (not result["video_path"] or not result["description"] or not result["uploader"] or not result["thumbnail"]):
         embed_ctx = fetch_instagram_embed_context(reel_url)
@@ -243,9 +256,10 @@ def _format_crawled_context(pages: List[dict], all_links: List[str]) -> str:
         lines.append("Links: " + " | ".join(all_links[:6]))
     for page in pages[:3]:
         header = page.get("title") or page.get("url") or "Web source"
-        details = page.get("description") or page.get("snippet") or ""
+        details = " ".join(dict.fromkeys(filter(None, [str(page.get("description") or "")[:180],
+                                                       str(page.get("snippet") or "")[:420]])))
         if details:
-            lines.append(f"[{header}] ({page.get('url', '')}): {details[:450]}")
+            lines.append(f"[{header}] ({page.get('url', '')}): {details}")
         for nested in page.get("links") or []:
             if nested not in all_links:
                 lines.append(f"Apply/resource link found: {nested}")
@@ -272,7 +286,7 @@ def _enrich_with_web(
     if need_web_search or (not crawled and len((caption or "").strip()) < 140 and search_query):
         q = (search_query or "").strip()
         if not q:
-            words = " ".join(re.findall(r"[A-Za-z0-9@._-]+", f"{creator or ''} {caption or ''}")[:12])
+            words = " ".join(re.findall(r"[\w@.-]+", " ".join(filter(None, [caption, *seed_texts])))[:16])
             q = words.strip()
         if q:
             for page in search_and_crawl_web(q, max_results=2):
@@ -292,6 +306,7 @@ def analyze_reel_with_gemini(
     caption: str,
     creator: str,
     video_path: Optional[str] = None,
+    source_links: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Analyzes a reel (video + caption), extracts links, crawls referenced pages or
@@ -304,7 +319,7 @@ def analyze_reel_with_gemini(
     client = genai.Client(api_key=api_key)
     uploaded_file = None
 
-    pre_links, pre_pages = _enrich_with_web(caption, creator, [])
+    pre_links, pre_pages = _enrich_with_web(caption, creator, source_links or [])
     pre_context = _format_crawled_context(pre_pages, pre_links)
 
     prompt = f"""
@@ -427,7 +442,8 @@ Keep existing job fields. Add skills, experience, salary, eligibility and applic
 
     except Exception:
         # Even if Gemini fails, enrich from any embedded links or web search so the reel still has useful context.
-        urls, pages = _enrich_with_web(caption, creator, [], need_web_search=len((caption or "").strip()) < 140)
+        urls, pages = (pre_links, pre_pages) if pre_pages else _enrich_with_web(
+            caption, creator, source_links or [], need_web_search=len((caption or "").strip()) < 140)
         web_notes = _format_crawled_context(pages, urls)
         tags = [t.strip("#").lower() for t in re.findall(r"#\w+", caption or "")]
         summary_parts = [caption[:220]] if caption else [f"Reel from @{creator or 'creator'}"]

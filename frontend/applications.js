@@ -169,6 +169,7 @@ function applicationCard(lead) {
   const summary = node("summary", title + " — " + lead.action);
   card.append(summary);
   if (lead.snooze && lead.status === "Open") card.append(node("p", "Reminder from " + lead.snooze));
+  if (lead.excerpt) card.append(node("p", lead.excerpt));
   card.append(node("p", [job.location, lead.forum && "Forum: " + lead.forum, job.deadline && "Deadline " + job.deadline, job.how_to_apply].filter(Boolean).join(" · ")));
   const links = node("div", "");
   links.className = "filter-actions";

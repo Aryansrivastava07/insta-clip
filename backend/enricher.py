@@ -36,24 +36,34 @@ class _TextExtractor(HTMLParser):
         self.title_parts: List[str] = []
         self.meta_desc: List[str] = []
         self.text_parts: List[str] = []
+        self.article_parts: List[str] = []
+        self.article_depth = 0
         self.links: List[str] = []
+        self.search_results: List[str] = []
+        self.video_url = ""
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if tag in ("script", "style", "noscript", "svg"):
+        if tag in ("script", "style", "noscript", "svg", "nav", "footer"):
             self._skip_depth += 1
             return
         if tag == "title":
             self._in_title = True
+        elif tag in ("main", "article"):
+            self.article_depth += 1
         elif tag == "meta":
             name = (attr_map.get("name") or attr_map.get("property") or "").lower()
-            if name in ("description", "og:description", "twitter:description", "og:title"):
+            if name in ("og:video", "og:video:url", "og:video:secure_url"):
+                self.video_url = attr_map.get("content", "")
+            if name in ("description", "og:description", "twitter:description"):
                 content = attr_map.get("content", "").strip()
                 if content:
                     self.meta_desc.append(content)
         elif tag == "a":
             href = attr_map.get("href", "").strip()
+            if "result__a" in attr_map.get("class", "").split() and href:
+                self.search_results.append(href)
             if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
                 abs_url = urljoin(self.base_url, href)
                 if HIGH_SIGNAL_LINK_RE.search(abs_url):
@@ -61,10 +71,12 @@ class _TextExtractor(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
+        if tag in ("script", "style", "noscript", "svg", "nav", "footer") and self._skip_depth > 0:
             self._skip_depth -= 1
         elif tag == "title":
             self._in_title = False
+        elif tag in ("main", "article") and self.article_depth:
+            self.article_depth -= 1
 
     def handle_data(self, data):
         if self._skip_depth > 0:
@@ -76,6 +88,8 @@ class _TextExtractor(HTMLParser):
             self.title_parts.append(cleaned)
         else:
             self.text_parts.append(cleaned)
+            if self.article_depth:
+                self.article_parts.append(cleaned)
 
 
 def is_safe_public_url(url: str) -> bool:
@@ -150,7 +164,21 @@ def _unescape_ig_url(raw: str) -> str:
     for _ in range(3):
         if "\\/" in val or "\\u" in val or "\\\\" in val:
             val = val.replace("\\\\", "\\").replace("\\/", "/").replace("\\u0026", "&").replace("\\u0025", "%")
-    return val
+    return unescape(val)
+
+
+def _instagram_video_url(html, parser):
+    if parser.video_url:
+        return parser.video_url
+    decoded = html.replace(r'\"', '"')
+    for pattern in (r'"video_url"\s*:\s*"([^"]+)"',
+                    r'"video_versions"\s*:\s*\[\s*\{[^{}]*?"url"\s*:\s*"([^"]+)"'):
+        match = re.search(pattern, decoded)
+        if match:
+            url = _unescape_ig_url(match.group(1))
+            if url.startswith("https://"):
+                return url
+    return ""
 
 
 def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
@@ -174,6 +202,7 @@ def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
         if res.ok and isinstance(res.text, str):
             parser = _TextExtractor(embed_url)
             parser.feed(res.text)
+            video_url = _instagram_video_url(res.text, parser)
             raw_text = " ".join(parser.text_parts)
             m = re.search(r'<div class="Caption"[^>]*>(.*?)</div>', res.text, re.S | re.I)
             if m:
@@ -185,11 +214,6 @@ def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
                 handle = h.group(1)
             if handle and caption.startswith(handle + " "):
                 caption = caption[len(handle):].strip()
-            vm = re.search(r'\\"video_url\\":\\"([^"]+?)\\"', res.text) or re.search(r'"video_url":"([^"]+)"', res.text)
-            if vm:
-                candidate = _unescape_ig_url(vm.group(1))
-                if candidate.startswith("https://"):
-                    video_url = candidate
             links = extract_urls(caption, raw_text, *parser.links)
     except requests.RequestException:
         pass
@@ -213,10 +237,13 @@ def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
         except (requests.RequestException, ValueError):
             pass
 
-    if not caption or not handle:
+    if not caption or not handle or not video_url:
         try:
             mres = requests.get(canonical, headers={"User-Agent": USER_AGENT}, timeout=6)
             if mres.ok and isinstance(mres.text, str):
+                parser = _TextExtractor(canonical)
+                parser.feed(mres.text)
+                video_url = video_url or _instagram_video_url(mres.text, parser)
                 og = re.search(r'<meta[^>]+(?:property|name)=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', mres.text, re.I)
                 if og:
                     desc = unescape(og.group(1)).strip()
@@ -247,12 +274,18 @@ def crawl_url(url: str, max_chars: int = 2500) -> Dict[str, object]:
     if not is_safe_public_url(url):
         return {}
     try:
-        res = requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"},
-            timeout=8,
-            allow_redirects=True,
-        )
+        for _ in range(6):
+            res = requests.get(
+                url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"},
+                timeout=8, allow_redirects=False,
+            )
+            if res.status_code not in (301, 302, 303, 307, 308):
+                break
+            url = urljoin(url, res.headers.get("Location", ""))
+            if not is_safe_public_url(url):
+                return {}
+        else:
+            return {}
         if not res.ok or not isinstance(res.text, str):
             return {}
         final_url = res.url or url
@@ -260,13 +293,13 @@ def crawl_url(url: str, max_chars: int = 2500) -> Dict[str, object]:
             return {}
         ctype = (res.headers.get("content-type") or "").lower()
         if "text" not in ctype and "html" not in ctype and "json" not in ctype:
-            return {"url": final_url, "title": final_url, "description": "", "snippet": "", "links": []}
+            return {}
         body = res.text[:500_000]
         parser = _TextExtractor(final_url)
         parser.feed(body)
         title = " ".join(parser.title_parts)[:240]
         desc = " ".join(parser.meta_desc)[:500]
-        snippet = " ".join(parser.text_parts)[:max_chars]
+        snippet = " ".join(parser.article_parts or parser.text_parts)[:max_chars]
         nested = []
         for link in parser.links:
             if link not in nested and is_safe_public_url(link):
@@ -296,13 +329,14 @@ def search_and_crawl_web(query: str, max_results: int = 3) -> List[Dict[str, obj
         )
         if not res.ok or not isinstance(res.text, str):
             return []
-        raw_links = re.findall(r'class="result__a"[^>]+href="([^"]+)"', res.text)
+        parser = _TextExtractor(res.url or "https://html.duckduckgo.com/")
+        parser.feed(res.text)
         urls: List[str] = []
-        for raw in raw_links:
+        for raw in parser.search_results:
             href = unescape(raw)
             if "uddg=" in href:
                 qs = parse_qs(urlsplit(href).query).get("uddg", [])
-                href = unquote(qs[0]) if qs else href
+                href = qs[0] if qs else href
             if href.startswith("//"):
                 href = "https:" + href
             if not any(s in href.lower() for s in SKIP_HOST_SUBSTRINGS) and is_safe_public_url(href):

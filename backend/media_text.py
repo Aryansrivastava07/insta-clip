@@ -2,6 +2,7 @@
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -12,10 +13,18 @@ _worker = threading.Lock()
 _whisper_models = {}
 
 
+def ffmpeg_binary():
+    binary = os.getenv("FFMPEG_BINARY") or shutil.which("ffmpeg")
+    if binary:
+        return binary
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
 def _decode(path, args):
     return subprocess.run(
         [
-            os.getenv("FFMPEG_BINARY", "ffmpeg"),
+            ffmpeg_binary(),
             "-nostdin",
             "-loglevel",
             "error",
@@ -58,7 +67,8 @@ def _speech(path):
     samples = np.frombuffer(raw, dtype="<i2")
     if not samples.size or max(abs(int(samples.min())), abs(int(samples.max()))) < 32:
         return "No audible speech detected."
-    model_path = os.getenv("WHISPER_MODEL_PATH", "/opt/instaclip/ggml-tiny-q5_1.bin")
+    local_model = Path(__file__).resolve().parents[1] / "data" / "ggml-tiny-q5_1.bin"
+    model_path = os.getenv("WHISPER_MODEL_PATH") or str(local_model if local_model.is_file() else "/opt/instaclip/ggml-tiny-q5_1.bin")
     if not Path(model_path).is_file():
         raise FileNotFoundError("Local speech model is missing")
     model = _get_whisper_model(model_path)

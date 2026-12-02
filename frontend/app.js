@@ -391,6 +391,22 @@ async function retryTranscript(button) {
   }
 }
 
+async function downloadReel(button) {
+  const code = button.dataset.code;
+  button.disabled = true;
+  try {
+    const res = await fetch(`/api/reels/${encodeURIComponent(code)}/video`, {
+      headers: {Authorization: `Bearer ${authToken}`}
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || "Download failed.");
+    downloadBlob(await res.blob(), code + ".mp4");
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function formatLinkLabel(url) {
   try {
     const parsed = new URL(url);
@@ -428,6 +444,9 @@ async function readReelFile(input) {
 }
 
 function renderReelCard(reel) {
+  const [screenText, ...webSections] = (reel.on_screen_text || "").split(/(?:^|\n)Related web context:\s*/i);
+  const legacyLinks = /^Links:/i.test(screenText);
+  const webContext = (legacyLinks ? [screenText, ...webSections] : webSections).join("\n").trim();
   const transcript = (reel.transcript || "").startsWith("Transcript unavailable (AI processing error")
     ? "Transcript unavailable for this reel yet." : reel.transcript;
   const scorePercent = reel.score && reel.score > 0 ? Math.round(reel.score * 100) : null;
@@ -438,12 +457,6 @@ function renderReelCard(reel) {
     .map(u => `<a class="link-chip" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(formatLinkLabel(u))}</a>`)
     .join("");
   const isIgReel = !String(reel.reel_id || "").startsWith("share-") && /^[A-Za-z0-9_-]+$/.test(reel.reel_id || "");
-  const missingMedia = isIgReel && (
-    !reel.transcript ||
-    /^(Transcript unavailable|Connect your Gemini)/i.test(reel.transcript) ||
-    !reel.on_screen_text ||
-    /^(On-screen text unavailable|Add your Gemini)/i.test(reel.on_screen_text)
-  );
   const rawCreator = (reel.creator_username || "creator").trim();
   const handleValid = /^[A-Za-z0-9_.]+$/.test(rawCreator) && rawCreator !== "shared" && rawCreator !== "unknown";
   const creatorHref = handleValid ? `https://instagram.com/${encodeURIComponent(rawCreator)}` : (reel.reel_url || "#");
@@ -466,6 +479,7 @@ function renderReelCard(reel) {
       </div>
 
       ${linksHtml ? `<div class="reel-links">${linksHtml}</div>` : ""}
+      ${isIgReel || webContext ? `<details><summary>Web sources and findings</summary><div class="details-content">${escapeHtml(webContext || "No web sources saved for this reel.")}</div></details>` : ""}
 
       <!-- COLLAPSIBLE AUDIO TRANSCRIPT -->
       <div class="details-collapsible">
@@ -483,20 +497,21 @@ function renderReelCard(reel) {
       <div class="details-collapsible">
         <button class="details-toggle" onclick="toggleDetails('visual-${escapeHtml(reel.reel_id)}')">
           <span>🌐</span>
-          <span>On-Screen Text & Web Context</span>
+          <span>On-Screen Text</span>
           <span>▾</span>
         </button>
         <div id="visual-${escapeHtml(reel.reel_id)}" class="details-content hidden">
-          ${escapeHtml(reel.on_screen_text || "No on-screen text or links recorded.")}
+          ${escapeHtml((!legacyLinks && screenText.trim()) || "No on-screen text recorded.")}
         </div>
       </div>
 
       ${tagsHtml ? `<div class="reel-tags">${tagsHtml}</div>` : ''}
 
       <div class="reel-footer">
+        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="downloadReel(this)">Download MP4</button>` : ""}
         ${isIgReel ? `<button type="button" class="btn btn-primary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">▶ Watch Reel</button>` : ""}
         ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)" title="Re-index video, links, and web context">↻ Re-index</button>` : ""}
-        ${missingMedia ? `<button type="button" class="btn btn-secondary btn-sm" onclick="this.nextElementSibling.click()" title="Upload a downloaded MP4 to extract speech and screen text locally">Read original MP4</button><input type="file" accept="video/mp4" class="hidden" data-code="${escapeHtml(reel.reel_id)}" onchange="readReelFile(this)">` : ""}
+        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" onclick="this.nextElementSibling.click()" title="Upload the MP4 for playback and transcription">Read original MP4</button><input type="file" accept="video/mp4" class="hidden" data-code="${escapeHtml(reel.reel_id)}" onchange="readReelFile(this)">` : ""}
         <a href="${escapeHtml(reel.reel_url)}" target="_blank" rel="noopener noreferrer" class="reel-link-btn">
           <span>${isIgReel ? "Instagram" : "Open Link"}</span>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>

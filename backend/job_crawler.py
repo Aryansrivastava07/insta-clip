@@ -422,6 +422,7 @@ def fetch_daily_forum_jobs(prefs: dict, profile_skills: str = "", limit: int = 1
         results.append({
             "forum": item["forum"],
             "forum_url": forum_url,
+            "excerpt": item["description"][:600],
             "posting": posting,
             "board": gh[0] if gh else "",
             "board_id": gh[1] if gh else "",
