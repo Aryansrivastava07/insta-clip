@@ -59,7 +59,8 @@ async function jobApi(path = "", options = {}) {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(typeof error.detail === "string" ? error.detail : "Application queue request failed.");
+    const detail = Array.isArray(error.detail) ? error.detail.map(e => e.loc.slice(1).join(" ") + ": " + e.msg).join(". ") : error.detail;
+    throw new Error(detail || "Application queue request failed.");
   }
   return response;
 }
@@ -67,6 +68,8 @@ async function jobApi(path = "", options = {}) {
 function resetApplications() {
   jobRequest++;
   queueState = null;
+  clearTimeout(discoveryTimer);
+  document.getElementById("discoveryStatus").textContent = "";
   appList.replaceChildren();
   document.getElementById("applicantDialog").close();
   document.getElementById("applicantForm").reset();
@@ -84,6 +87,7 @@ async function loadApplications() {
     const state = await (await jobApi()).json();
     if (request !== jobRequest) return;
     queueState = state;
+    displayDiscovery(state.discovery || {});
     reminders.elements.enabled.checked = state.enabled;
     reminders.elements.email.value = state.email;
     document.getElementById("dueCount").textContent = state.due + " to review";
@@ -170,11 +174,12 @@ function applicationCard(lead) {
   card.append(summary);
   if (lead.snooze && lead.status === "Open") card.append(node("p", "Reminder from " + lead.snooze));
   if (lead.excerpt) card.append(node("p", lead.excerpt));
+  if (lead.match_rank) card.append(node("p", "Profile match #" + lead.match_rank + " · " + lead.match_reasons.join(", ")));
   card.append(node("p", [job.location, lead.forum && "Forum: " + lead.forum, job.deadline && "Deadline " + job.deadline, job.how_to_apply].filter(Boolean).join(" · ")));
   const links = node("div", "");
   links.className = "filter-actions";
   if (Object.keys(lead.sources).length) links.append(externalLink("Source reel", Object.values(lead.sources)[0]));
-  if (lead.forum_url && lead.forum_url !== lead.posting) links.append(externalLink("Forum post", lead.forum_url));
+  if (lead.forum_url && lead.forum_url !== lead.posting) links.append(externalLink("Source page", lead.forum_url));
   if (lead.posting) {
     const posting = externalLink("Open employer posting", lead.posting);
     if (lead.action === "Review posting") posting.dataset.nextAction = "";
@@ -294,9 +299,10 @@ function renderApplicationList() {
   if (!queueState) return;
   const terms = leadQuery.value.toLowerCase().trim().split(/\s+/);
   const matches = queueState.leads.filter(lead => {
-    const text = Object.values(lead.job).join(" ").toLowerCase();
+    const text = [...Object.values(lead.job), lead.excerpt || ""].join(" ").toLowerCase();
     return (!leadStatus.value || lead.status === leadStatus.value) && terms.every(term => text.includes(term));
   });
+  matches.sort((a, b) => (a.match_rank || Infinity) - (b.match_rank || Infinity));
   appList.replaceChildren(...matches.map(applicationCard));
   if (!matches.length) appList.textContent = "No matching applications.";
 }
@@ -311,7 +317,7 @@ document.getElementById("applicantOpen").onclick = async () => {
   for (const name of queueState.profile_fields) {
     const label = node("label", name === "Resume" ? "Résumé text" : name);
     const input = document.createElement(["Resume", "Cover Letter"].includes(name) ? "textarea" : "input");
-    input.name = name;
+    input.name = "profile_" + name;
     input.maxLength = 30000;
     if (name === "Email") input.type = "email";
     input.value = queueState.profile[name] || "";
@@ -319,47 +325,74 @@ document.getElementById("applicantOpen").onclick = async () => {
     fields.append(label);
   }
   const prefs = queueState.automation;
+  applicantForm.elements.career_sites.value = (prefs.career_sites || []).join("\n");
   applicantForm.elements.boards.value = (prefs.boards || []).join(", ");
   applicantForm.elements.role.value = prefs.role || "";
   applicantForm.elements.skills.value = prefs.skills || "";
   applicantForm.elements.location.value = prefs.location || "";
   applicantForm.elements.forums_enabled.checked = prefs.forums_enabled !== false;
-  applicantForm.elements.submit.checked = !!prefs.submit;
+  applicantForm.elements.auto_submit.checked = !!prefs.submit;
   document.getElementById("profileMessage").textContent = "";
   applicantDialog.showModal();
 };
 document.getElementById("profileClose").onclick = () => applicantDialog.close();
-applicantForm.onsubmit = async event => {
+applicantForm.addEventListener("submit", async event => {
   event.preventDefault();
-  const fields = applicantForm.elements;
-  const profile = Object.fromEntries(queueState.profile_fields.map(key => [key, fields[key].value]));
+  const saveButton = document.getElementById("profileSave");
+  const status = document.getElementById("profileMessage");
+  saveButton.disabled = true;
+  status.textContent = "Saving profile…";
   try {
+    const fields = new FormData(applicantForm);
+    const profile = Object.fromEntries(queueState.profile_fields.map(key => [key, fields.get("profile_" + key)]));
     await jobApi("/profile", {method:"PUT", body:JSON.stringify({
-      profile, boards:fields.boards.value.split(",").map(s => s.trim()).filter(Boolean),
-      role:fields.role.value, skills:fields.skills.value, location:fields.location.value,
-      forums_enabled:fields.forums_enabled.checked, submit:fields.submit.checked
+      profile, boards:fields.get("boards").split(",").map(s => s.trim()).filter(Boolean),
+      career_sites:fields.get("career_sites").split(/[\n,]+/).map(s => s.trim()).filter(Boolean),
+      role:fields.get("role"), skills:fields.get("skills"), location:fields.get("location"),
+      forums_enabled:fields.has("forums_enabled"), submit:fields.has("auto_submit")
     })});
     applicantDialog.close();
     await loadApplications();
     showToast("Application profile saved.");
-  } catch (err) { document.getElementById("profileMessage").textContent = err.message; }
-};
+  } catch (err) { status.textContent = err.message; }
+  finally { saveButton.disabled = false; }
+});
+let discoveryTimer;
+function displayDiscovery(run) {
+  clearTimeout(discoveryTimer);
+  const button = document.getElementById("discoverJobs");
+  const status = document.getElementById("discoveryStatus");
+  button.disabled = run.status === "running";
+  if (run.status === "running") {
+    status.textContent = "Searching career pages, employer boards, and job forums…";
+    const token = authToken;
+    discoveryTimer = setTimeout(async () => {
+      try {
+        const latest = await (await jobApi("/discovery")).json();
+        if (token !== authToken) return;
+        displayDiscovery(latest);
+        if (latest.status === "done") await loadApplications();
+      } catch (err) {
+        if (token === authToken) { status.textContent = err.message; button.disabled = false; }
+      }
+    }, 3000);
+  } else if (run.status === "done") {
+    status.textContent = `${run.added} new matches. Indexed ${run.career_indexed} openings from ${run.career_pages} career pages. Checked ${run.forums_checked} forums.`
+      + (run.unavailable?.length ? " Unavailable: " + run.unavailable.join(", ") : "");
+  } else {
+    status.textContent = run.message || "";
+  }
+}
+
 document.getElementById("discoverJobs").onclick = async event => {
   const button = event.currentTarget;
   const prefs = queueState?.automation || {};
   const hasMissingReel = (queueState?.leads || []).some(l => l.status === "Open" && !l.posting);
-  if (!prefs.boards?.length && !prefs.role && !prefs.skills && !hasMissingReel) {
+  if (!prefs.boards?.length && !prefs.career_sites?.length && !prefs.role && !prefs.skills && !queueState?.profile?.Resume && !hasMissingReel) {
     return document.getElementById("applicantOpen").click();
   }
   button.disabled = true;
-  button.textContent = "Crawling forums & links…";
   try {
-    const result = await (await jobApi("/discover", {method:"POST"})).json();
-    await loadApplications();
-    const parts = [result.added + " new openings"];
-    if (result.crawled) parts.push(result.crawled + " employer link(s) found");
-    if (result.unavailable?.length) parts.push("Unavailable boards: " + result.unavailable.join(", "));
-    showToast(parts.join(" · ") + ".");
-  } catch (err) { showToast(err.message); }
-  finally { button.disabled = false; button.textContent = "Find forum & employer jobs"; }
+    displayDiscovery(await (await jobApi("/discovery", {method:"POST"})).json());
+  } catch (err) { button.disabled = false; showToast(err.message); }
 };

@@ -9,12 +9,13 @@ def run(task):
         raise SystemExit("Set DATABASE_URL to the shared Neon PostgreSQL database.")
     from application_store import account_ids, read
     from applications import IST, tick, process_test_email
-    from database import db_get_user_by_id
+    from database import db_get_user_by_id, init_db
     from fastapi import HTTPException
     def sync_inbox(*, user):
         from main import sync_inbox as sync
         return sync(user=user)
 
+    init_db()
     failures = 0
     enabled = 0
     now = datetime.now(IST)

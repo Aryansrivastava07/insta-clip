@@ -56,6 +56,14 @@ model JobWorkspace {
   @@map("job_workspaces")
 }
 
+model CareerOpening {
+  posting  String @id
+  content  String
+  seen_on  String
+  deadline String
+  @@map("career_openings")
+}
+
 model CollectorLink {
   user_id Int @id
   code_hash String? @unique

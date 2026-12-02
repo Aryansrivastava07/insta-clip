@@ -19,16 +19,17 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from typing import Literal
 
 from auth import get_current_user
-from application_store import account_ids, modify, read
+from application_store import account_ids, modify, read, active_openings, store_openings
+from career_jobs import crawl_career_sites, rank_matches
 from database import db_get_user_by_id, db_get_user_reels
 from jobs import job_for_reel
 from job_automation import PROFILE_FIELDS, apply_matches, form_answer, import_boards
-from job_crawler import fetch_daily_forum_jobs, find_employer_posting, normalize_gh_url, parse_gh_parts
+from job_crawler import fetch_daily_forum_jobs, find_employer_posting, normalize_gh_url, parse_gh_parts, valid_https_url
 
 router = APIRouter(prefix="/api/applications")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -195,6 +196,7 @@ def import_forum_jobs(uid, resolve_links=True):
     if not prefs.get("forums_enabled", True):
         return {"added": 0, "forums_checked": 0, "unavailable": []}
     report = fetch_daily_forum_jobs(prefs, profile_skills=prefs.get("skills", ""), limit=15, resolve_links=resolve_links)
+    store_openings(report.get("openings", []), today())
     if not report["jobs"]:
         return {"added": 0, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
 
@@ -247,11 +249,56 @@ def import_forum_jobs(uid, resolve_links=True):
     return {"added": added, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
 
 
-def prepare(uid):
+def recent_openings():
+    now = datetime.now(IST).date()
+    return active_openings(now.isoformat(), (now - timedelta(days=30)).isoformat())
+
+
+def merge_career_matches(state, items):
+    leads = state.setdefault("leads", {})
+    existing = {normalize_gh_url(v["posting"]): v for v in leads.values() if v.get("posting")}
+    existing.update((lead["forum_url"], lead) for lead in leads.values() if lead.get("forum") and lead.get("forum_url"))
+    for lead in leads.values():
+        lead.pop("match_reasons", None)
+        lead.pop("match_rank", None)
+    ranked = rank_matches(items, state.get("automation", {}), state.get("profile", {}))
+    added = 0
+    for position, (_, item, reasons) in enumerate(ranked[:50], 1):
+        posting = item["posting"]
+        lead = existing.get(posting)
+        if lead and lead.get("match_rank"):
+            continue
+        if lead is None:
+            key = "career-" + hashlib.sha256(posting.encode()).hexdigest()[:20]
+            lead = leads[key] = dict(id=key, sources={}, discovered_by="career site", posting=posting,
+                                     status="Open", answers={}, questions=[], snooze="", applied="", confirmation="", resume="")
+            added += 1
+        if lead.get("discovered_by") == "career site":
+            lead.update(job={k: item[k] for k in ("role", "company", "location", "skills", "deadline")},
+                        excerpt=item["excerpt"], forum_url=item["source"])
+        lead.update(match_rank=position, match_reasons=reasons)
+    return added
+
+
+def import_career_jobs(uid):
+    state = read(uid)[1]
+    prefs = state.get("automation", {})
+    if not (prefs.get("role") or prefs.get("skills") or prefs.get("career_sites") or state.get("profile", {}).get("Resume")):
+        return {"pages": 0, "indexed": 0, "added": 0, "unavailable": []}
+    items, pages, failed = crawl_career_sites(prefs)
+    store_openings(items, today())
+    catalog = recent_openings()
+    added = modify(uid, lambda s: merge_career_matches(s, catalog))
+    return {"pages": pages, "indexed": len(items), "added": added, "unavailable": failed}
+
+
+def prepare(uid, *, career_search=False):
     discover(uid)
     report = import_boards(uid)
     crawl_missing_postings(uid)
     forum_report = import_forum_jobs(uid)
+    if career_search and read(uid)[1].get("automation", {}).get("forums_enabled", True):
+        import_career_jobs(uid)
     unavailable_notes = []
     if report["unavailable"]:
         unavailable_notes.append("Could not refresh employer boards: " + ", ".join(report["unavailable"]))
@@ -307,14 +354,22 @@ def snapshot(uid, user):
             **reminder_status(state), "digest": state.get("digest", ""),
             "sheet": sheet_id(user), "sheet_note": state.get("sheet_note", ""),
             "automation": state.get("automation", {}), "profile_fields": PROFILE_FIELDS,
+            "discovery": discovery_status(state),
             "profile": profile, "due": len(due_leads(state, today())),
             "leads": [dict(v, filled_answers={q["label"]: form_answer(q, v, profile) for q in v["questions"]}, action=next_action(v, profile)) for v in state.get("leads", {}).values()]}
 
 
 @router.get("")
 def queue(user=Depends(get_current_user)):
-    discover(user["id"])
-    return snapshot(user["id"], user)
+    uid = user["id"]
+    discover(uid)
+    state = read(uid)[1]
+    prefs = state.get("automation", {})
+    if (prefs.get("role") or prefs.get("skills") or state.get("profile", {}).get("Resume")
+            or any(lead.get("match_rank") for lead in state.get("leads", {}).values())):
+        catalog = recent_openings()
+        modify(uid, lambda s: merge_career_matches(s, catalog))
+    return snapshot(uid, user)
 
 
 @router.get("/morning")
@@ -338,6 +393,7 @@ def extension_download(user=Depends(get_current_user)):
 class ApplicantSettings(BaseModel):
     profile: dict[str, str]
     boards: list[str] = Field(default_factory=list, max_length=5)
+    career_sites: list[str] = Field(default_factory=list, max_length=10)
     role: str = Field(default="", max_length=100)
     location: str = Field(default="", max_length=100)
     skills: str = Field(default="", max_length=300)
@@ -348,10 +404,13 @@ class ApplicantSettings(BaseModel):
 @router.put("/profile")
 def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
     boards = list(dict.fromkeys(b.strip().lower() for b in req.boards if b.strip()))
+    sites = list(dict.fromkeys(url.strip() for url in req.career_sites if url.strip()))
+    if any(len(url) > 2048 or not valid_https_url(url) for url in sites):
+        raise HTTPException(422, "Enter a public HTTPS URL for each career site.")
     if any(not re.fullmatch(r"[a-z0-9_-]{1,80}", b) for b in boards):
         raise HTTPException(422, "Enter Greenhouse board names, separated by commas.")
-    if boards and not req.role.strip():
-        raise HTTPException(422, "Enter a target role for job discovery.")
+    if req.submit and boards and not req.role.strip():
+        raise HTTPException(422, "Enter a target role to enable automated board submissions.")
     if req.submit and not boards and not (req.forums_enabled and (req.role.strip() or req.skills.strip())):
         raise HTTPException(422, "Enter a target role/skills for daily job forums or select at least one employer board.")
     if any(k not in PROFILE_FIELDS or len(v) > 30000 for k, v in req.profile.items()):
@@ -363,7 +422,7 @@ def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
                 profile[key] = value.strip()
             else:
                 profile.pop(key, None)
-        s["automation"] = dict(boards=boards, role=req.role.strip(), location=req.location.strip(),
+        s["automation"] = dict(boards=boards, career_sites=sites, role=req.role.strip(), location=req.location.strip(),
                                skills=req.skills.strip(), forums_enabled=req.forums_enabled, submit=req.submit)
     modify(user["id"], save)
     return {"saved": True}
@@ -376,6 +435,7 @@ def refresh_boards(user=Depends(get_current_user)):
     board_report = import_boards(uid)
     crawled = crawl_missing_postings(uid)
     forum_report = import_forum_jobs(uid)
+    careers = import_career_jobs(uid)
     for item in list(read(uid)[1].get("leads", {}).values()):
         if item["status"] == "Open" and GH.fullmatch(item["posting"]) and not item["questions"]:
             try:
@@ -383,13 +443,52 @@ def refresh_boards(user=Depends(get_current_user)):
             except requests.RequestException:
                 continue
     return {
-        "added": board_report["added"] + forum_report["added"],
+        "added": board_report["added"] + forum_report["added"] + careers["added"],
+        "career_pages": careers["pages"], "career_indexed": careers["indexed"],
         "board_added": board_report["added"],
         "forum_added": forum_report["added"],
         "crawled": crawled,
         "forums_checked": forum_report["forums_checked"],
-        "unavailable": board_report["unavailable"],
+        "unavailable": board_report["unavailable"] + forum_report["unavailable"] + careers["unavailable"],
     }
+
+
+def discovery_status(state):
+    run = state.get("discovery", {})
+    if run.get("status") == "running" and time.time() - run["started"] > 1800:
+        return {"status": "error", "message": "Discovery was interrupted. Start a new search."}
+    return run
+
+
+@router.get("/discovery")
+def get_discovery(user=Depends(get_current_user)):
+    return discovery_status(read(user["id"])[1])
+
+
+@router.post("/discovery", status_code=202)
+def start_discovery(tasks: BackgroundTasks, user=Depends(get_current_user)):
+    uid = user["id"]
+    run = {"status": "running", "id": uuid4().hex, "started": time.time()}
+    def claim(state):
+        current = discovery_status(state)
+        if current.get("status") == "running":
+            return current
+        state["discovery"] = run
+        return run
+    claimed = modify(uid, claim)
+    if claimed["id"] == run["id"]:
+        def work():
+            try:
+                result = {"status": "done", **refresh_boards({"id": uid})}
+            except Exception:
+                LOG.exception("Job discovery failed for account %s", uid)
+                result = {"status": "error", "message": "Discovery ended early. Saved openings are available. Retry the search."}
+            def finish(state):
+                if state.get("discovery", {}).get("id") == run["id"]:
+                    state["discovery"] = {**run, **result}
+            modify(uid, finish)
+        tasks.add_task(work)
+    return claimed
 
 
 class Preferences(BaseModel):
@@ -707,7 +806,7 @@ def tick(user, now, sync, task=None):
     def nightly():
         if (os.getenv("TELEGRAM_BOT_TOKEN")
                 or os.getenv("COLLECTOR_ONLY") == "true" or not read(uid)[1].get("inbox_enabled")):
-            prepare(uid)
+            prepare(uid, career_search=True)
             return
         try:
             result = sync(user=user)
@@ -716,17 +815,17 @@ def tick(user, now, sync, task=None):
                 note += " Some chats were unavailable."
         except Exception as exc:
             if isinstance(exc, HTTPException) and exc.status_code == 423:
-                prepare(uid)
+                prepare(uid, career_search=True)
                 if task == "nightly":
                     raise
                 return
             note = f"Nightly sync on {night} could not finish. Check the inbox connection in Settings."
             if task == "nightly":
                 modify(uid, lambda s: s.update(sync_note=note))
-                prepare(uid)
+                prepare(uid, career_search=True)
                 raise
         modify(uid, lambda s: s.update(sync_note=note))
-        prepare(uid)
+        prepare(uid, career_search=True)
 
     def morning():
         state = read(uid)[1]

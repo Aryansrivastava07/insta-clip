@@ -17,6 +17,9 @@ USE_PRISMA = bool(
 )
 
 prisma_client = None
+CAREER_TABLE = """CREATE TABLE IF NOT EXISTS career_openings (
+    posting TEXT PRIMARY KEY, content TEXT NOT NULL, seen_on TEXT NOT NULL, deadline TEXT NOT NULL
+)"""
 
 def get_prisma():
     global prisma_client
@@ -31,7 +34,7 @@ def init_db():
     """Initializes SQLite if not using Prisma, or connects to Prisma."""
     if USE_PRISMA:
         print("[DB] Using PostgreSQL via Prisma")
-        get_prisma()
+        get_prisma().execute_raw(CAREER_TABLE)
         return
 
     # Fallback to SQLite
@@ -39,6 +42,7 @@ def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL;")
     cursor = conn.cursor()
+    cursor.execute(CAREER_TABLE)
 
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS users (

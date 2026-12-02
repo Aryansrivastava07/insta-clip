@@ -159,8 +159,11 @@ def _score_candidate_url(url: str) -> int:
     return 10
 
 
-def _clean_html(text: str) -> str:
-    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()[:500]
+def _clean_html(text: str, limit=500) -> str:
+    decoded = unescape(text or "")
+    decoded = re.sub(r'<div\b[^>]*class=["\']content-(?:intro|conclusion)["\'][^>]*>.*?</div>', " ", decoded,
+                     flags=re.I | re.S)
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", decoded))).strip()[:limit]
 
 
 def _probe_greenhouse(slug: str, role: str, location: str = "") -> list[dict]:
@@ -384,6 +387,7 @@ def fetch_daily_forum_jobs(prefs: dict, profile_skills: str = "", limit: int = 1
         return {"jobs": [], "forums_checked": 0, "unavailable": []}
 
     matched: list[dict] = []
+    openings = {}
     unavailable: list[str] = []
     seen_keys: set[tuple[str, str]] = set()
     forums_checked = 0
@@ -403,6 +407,9 @@ def fetch_daily_forum_jobs(prefs: dict, profile_skills: str = "", limit: int = 1
             url = (item.get("url") or "").strip()
             if not valid_https_url(url):
                 continue
+            openings[url] = dict(posting=normalize_gh_url(url), role=item["title"], company=item["company"],
+                                 location=item["location"], skills=item["tags"], source=url,
+                                 excerpt=item["description"], deadline="")
             if not role_matches(target_role, item["title"], f"{item['tags']} {item['description']}", skills=skills):
                 continue
             if not location_matches(target_location, item["location"]):
@@ -418,6 +425,7 @@ def fetch_daily_forum_jobs(prefs: dict, profile_skills: str = "", limit: int = 1
         forum_url = item["url"]
         direct_url = resolve_direct_posting(forum_url) if resolve_links else forum_url
         posting = direct_url if valid_https_url(direct_url) else forum_url
+        openings[forum_url]["posting"] = normalize_gh_url(posting)
         gh = parse_gh_parts(posting)
         results.append({
             "forum": item["forum"],
@@ -433,4 +441,5 @@ def fetch_daily_forum_jobs(prefs: dict, profile_skills: str = "", limit: int = 1
                 "how_to_apply": f"Apply via {item['forum']} / employer link",
             },
         })
-    return {"jobs": results, "forums_checked": forums_checked, "unavailable": unavailable}
+    return {"jobs": results, "openings": list({o["posting"]: o for o in openings.values()}.values()),
+            "forums_checked": forums_checked, "unavailable": unavailable}

@@ -135,8 +135,9 @@
             <div class="application-body">
               <div class="filter-actions">
                 <button type="button" class="btn btn-primary btn-sm" id="applicantOpen">Application profile &amp; automation</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="discoverJobs">Find forum &amp; employer jobs</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="discoverJobs">Find matching jobs</button>
               </div>
+              <p role="status" id="discoveryStatus"></p>
               <form id="reminderForm" class="job-filters">
                 <label class="jobs-only"><input type="checkbox" name="enabled"> Enable nightly job automation and morning reminders</label>
                 <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
@@ -284,20 +285,22 @@
       <h2 id="applicantTitle">Application profile</h2>
       <div id="profileFields"></div>
       <h3>Job discovery</h3>
+      <label>Career sites (optional)<textarea name="career_sites" placeholder="https://example.com/careers"></textarea></label>
+      <small>Enter up to ten public career-page URLs, one per line. Discovery also searches the web for your target role or skills.</small>
       <label>Greenhouse employer boards<input name="boards" placeholder="e.g. cloudflare, stripe"></label>
       <small>Use the employer name from its Greenhouse board URL. Enter up to five, separated by commas.</small>
       <label>Words in the job title<input name="role" placeholder="e.g. Python, AI Developer, Software Engineer"></label>
       <label>Core skills (optional)<input name="skills" placeholder="e.g. Python, FastAPI, React, ML"></label>
-      <label>Location contains<input name="location" placeholder="e.g. Bengaluru or Remote"></label>
+      <label>Preferred locations<input name="location" maxlength="100" placeholder="e.g. Bengaluru, Remote"></label>
       <label><input type="checkbox" name="forums_enabled" checked> Crawl daily updated job forums &amp; employer links automatically</label>
-      <label><input type="checkbox" name="submit"> Submit matching hosted Greenhouse applications using my saved answers</label>
+      <label><input type="checkbox" name="auto_submit"> Submit matching hosted Greenhouse applications using my saved answers</label>
       <p>Enable nightly job automation in Job applications to run at 11 PM India time. The scheduler attempts up to five matching forms per run. Jobs that need more information appear in your queue.</p>
       <p role="status" id="profileMessage"></p>
-      <div class="filter-actions"><button class="btn btn-primary">Save profile</button><button type="button" class="btn btn-secondary" id="profileClose">Cancel</button></div>
+      <div class="filter-actions"><button type="submit" id="profileSave" class="btn btn-primary">Save profile</button><button type="button" class="btn btn-secondary" id="profileClose">Cancel</button></div>
     </form>
   </dialog>
   <script src="/static/app.js?v=media-text-1"></script>
-  <script src="/static/applications.js?v=jobs-4"></script>
+  <script src="/static/applications.js?v=jobs-5"></script>
   <script src="/static/collector.js?v=pwa-tg-2"></script>
 </body>
 </html>

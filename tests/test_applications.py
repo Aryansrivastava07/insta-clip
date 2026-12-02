@@ -12,9 +12,56 @@ import application_store as store
 import applications as jobs
 import job_automation as automation
 import job_crawler as crawler
+import career_jobs
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_hosted_board_keeps_requirements_beyond_intro_for_ranking(self):
+        board = "https://job-boards.greenhouse.io/acme"
+        intro = '&lt;div class="content-intro"&gt;About our company&lt;/div&gt;'
+        payload = {"jobs": [{"title": "Backend Engineer", "absolute_url": board + "/jobs/123",
+                             "content": intro + "&lt;p&gt;" + "Build services. " * 80 + "Rust&lt;/p&gt;",
+                             "location": {"name": "Remote"}}]}
+        with patch.object(career_jobs.requests, "get", return_value=Mock(json=lambda: payload)):
+            items, pages, _ = career_jobs.crawl_career_sites({"career_sites": [board]})
+        self.assertEqual(pages, 1)
+        self.assertNotIn("About our company", items[0]["excerpt"])
+        self.assertNotIn("Rust", items[0]["excerpt"])
+        self.assertEqual(len(career_jobs.rank_matches(items, {"skills": "Rust"}, {})), 1)
+
+    def test_career_index_traversal_and_profile_rematch(self):
+        start = "https://employer.example/careers"
+        listing = "https://employer.example/openings"
+        posting = "https://ats.example/jobs/123"
+        detail = {"url": posting, "structured": [{"@graph": [
+            {"@type": "JobPosting", "title": "Python Engineer", "hiringOrganization": {"name": "Example"},
+             "url": posting + "?utm_source=careers", "description": "Build Python and SQL services",
+             "jobLocationType": "TELECOMMUTE"},
+            {"@type": "JobPosting", "title": "Old Python Engineer", "url": "/jobs/expired",
+             "validThrough": "2020-01-03", "jobLocationType": "TELECOMMUTE"}]}]}
+        pages = {start: {"url": start, "anchors": [("/openings", "Current openings")]},
+                 listing: {"url": listing, "anchors": [(start, "Careers"), (posting, "Python Engineer")]},
+                 posting: detail}
+        prefs = jobs.ApplicantSettings(profile={"Resume": "Python Engineer experienced in SQL"},
+                                      role="Engineer", skills="Python, SQL", location="Remote", career_sites=[start])
+        jobs.save_profile(prefs, self.user)
+        with patch.object(career_jobs, "search_and_crawl_web", return_value=[]), \
+             patch.object(career_jobs, "crawl_url", side_effect=lambda url, **kw: pages[url]) as fetch:
+            report = jobs.import_career_jobs(self.uid)
+            self.assertEqual((fetch.call_count, report["pages"], report["indexed"], report["added"]), (3, 3, 2, 1))
+            self.assertEqual(jobs.import_career_jobs(self.uid)["added"], 0)
+        openings = jobs.recent_openings()
+        self.assertEqual([j["posting"] for j in openings], [posting])
+        matched = next(v for v in store.read(self.uid)[1]["leads"].values() if v.get("match_rank"))
+        self.assertIn("sql", matched["match_reasons"])
+        other = database.db_create_user("second", "hash")
+        second_user = database.db_get_user_by_id(other)
+        jobs.save_profile(jobs.ApplicantSettings(profile={}, role="Designer"), second_user)
+        self.assertFalse(jobs.queue(second_user)["leads"])
+        jobs.save_profile(jobs.ApplicantSettings(profile={"Resume": "Python Engineer"}), second_user)
+        self.assertEqual(len(jobs.queue(second_user)["leads"]), 1)
+        self.assertNotIn("Resume", openings[0])
+
     def test_first_recipient_can_receive_dashboard_only_digest(self):
         now = datetime.now(jobs.IST)
         store.modify(self.uid, lambda s: s.update(enabled=True))

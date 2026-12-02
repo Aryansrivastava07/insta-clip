@@ -49,3 +49,26 @@ def account_ids():
         return [r["id"] for r in db.get_prisma().query_raw("SELECT id FROM users")]
     with closing(db.get_sqlite_conn()) as conn:
         return [r[0] for r in conn.execute("SELECT id FROM users")]
+
+
+def store_openings(items, day):
+    rows = [(item["posting"], json.dumps(item), day, item["deadline"]) for item in items]
+    if not rows:
+        return
+    insert = "INSERT INTO career_openings (posting, content, seen_on, deadline) "
+    update = " ON CONFLICT(posting) DO UPDATE SET content=excluded.content, seen_on=excluded.seen_on, deadline=excluded.deadline"
+    if db.USE_PRISMA:
+        db.get_prisma().execute_raw(insert + "SELECT r->>0, r->>1, r->>2, r->>3 FROM jsonb_array_elements($1::jsonb) r" + update, json.dumps(rows))
+    else:
+        with closing(db.get_sqlite_conn()) as conn, conn:
+            conn.executemany(insert + "VALUES (?,?,?,?)" + update, rows)
+
+
+def active_openings(day, since):
+    query = "SELECT content FROM career_openings WHERE seen_on >= $1 AND (deadline='' OR deadline >= $2)"
+    if db.USE_PRISMA:
+        rows = db.get_prisma().query_raw(query, since, day)
+    else:
+        with closing(db.get_sqlite_conn()) as conn:
+            rows = conn.execute(query.replace("$1", "?").replace("$2", "?"), (since, day)).fetchall()
+    return [json.loads(row["content"]) for row in rows]

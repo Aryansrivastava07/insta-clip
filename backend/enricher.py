@@ -1,5 +1,6 @@
 """Link extraction, Instagram embed fallback, and SSRF-safe web crawling."""
 import ipaddress
+import json
 import re
 import socket
 from html import unescape
@@ -28,7 +29,7 @@ HIGH_SIGNAL_LINK_RE = re.compile(
 
 
 class _TextExtractor(HTMLParser):
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, career=False):
         super().__init__()
         self.base_url = base_url
         self._skip_depth = 0
@@ -41,10 +42,24 @@ class _TextExtractor(HTMLParser):
         self.links: List[str] = []
         self.search_results: List[str] = []
         self.video_url = ""
+        self.career = career
+        self.structured = []
+        self._in_json = False
+        self._anchor = ""
+        self.anchors = []
+        self.headings = []
+        self._in_heading = False
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if self.career:
+            if tag == "script":
+                self._in_json = attr_map.get("type", "").lower() == "application/ld+json"
+            elif tag == "h1":
+                self._in_heading = True
+            elif tag == "a":
+                self._anchor = attr_map.get("href", "")
         if tag in ("script", "style", "noscript", "svg", "nav", "footer"):
             self._skip_depth += 1
             return
@@ -71,6 +86,12 @@ class _TextExtractor(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
+        if tag == "script":
+            self._in_json = False
+        elif tag == "h1":
+            self._in_heading = False
+        elif tag == "a":
+            self._anchor = ""
         if tag in ("script", "style", "noscript", "svg", "nav", "footer") and self._skip_depth > 0:
             self._skip_depth -= 1
         elif tag == "title":
@@ -79,11 +100,20 @@ class _TextExtractor(HTMLParser):
             self.article_depth -= 1
 
     def handle_data(self, data):
+        if self._in_json:
+            try:
+                self.structured.append(json.loads(data))
+            except (ValueError, RecursionError):
+                pass
         if self._skip_depth > 0:
             return
         cleaned = " ".join(data.split())
         if not cleaned:
             return
+        if self._in_heading:
+            self.headings.append(cleaned)
+        if self._anchor and len(self.anchors) < 1000:
+            self.anchors.append((self._anchor, cleaned))
         if self._in_title:
             self.title_parts.append(cleaned)
         else:
@@ -269,7 +299,7 @@ def fetch_instagram_embed_context(reel_url: str) -> Dict[str, object]:
     }
 
 
-def crawl_url(url: str, max_chars: int = 2500) -> Dict[str, object]:
+def crawl_url(url: str, max_chars: int = 2500, *, career=False) -> Dict[str, object]:
     """Safely fetch a public URL and extract title, meta description, body snippet, and apply links."""
     if not is_safe_public_url(url):
         return {}
@@ -277,45 +307,57 @@ def crawl_url(url: str, max_chars: int = 2500) -> Dict[str, object]:
         for _ in range(6):
             res = requests.get(
                 url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain"},
-                timeout=8, allow_redirects=False,
+                timeout=8, allow_redirects=False, stream=career,
             )
             if res.status_code not in (301, 302, 303, 307, 308):
                 break
             url = urljoin(url, res.headers.get("Location", ""))
+            res.close()
             if not is_safe_public_url(url):
                 return {}
         else:
             return {}
-        if not res.ok or not isinstance(res.text, str):
-            return {}
         final_url = res.url or url
-        if not is_safe_public_url(final_url):
-            return {}
         ctype = (res.headers.get("content-type") or "").lower()
-        if "text" not in ctype and "html" not in ctype and "json" not in ctype:
+        if (not res.ok or not is_safe_public_url(final_url)
+                or not any(t in ctype for t in ("text", "html", "json"))):
+            res.close()
             return {}
-        body = res.text[:500_000]
-        parser = _TextExtractor(final_url)
+        if career:
+            with res:
+                raw = bytearray()
+                for chunk in res.iter_content(32768):
+                    raw.extend(chunk)
+                    if len(raw) >= 1_000_000:
+                        break
+                body = raw.decode(res.encoding if "charset=" in ctype and res.encoding else "utf-8", errors="replace")
+        else:
+            body = res.text[:500_000]
+        parser = _TextExtractor(final_url, career=career)
         parser.feed(body)
         title = " ".join(parser.title_parts)[:240]
         desc = " ".join(parser.meta_desc)[:500]
         snippet = " ".join(parser.article_parts or parser.text_parts)[:max_chars]
         nested = []
         for link in parser.links:
+            if len(nested) >= 5 or career:
+                break
             if link not in nested and is_safe_public_url(link):
                 nested.append(link)
         return {
+            **({"structured": parser.structured, "anchors": parser.anchors,
+                "heading": " ".join(parser.headings)} if career else {}),
             "url": final_url,
             "title": title,
             "description": desc,
             "snippet": snippet,
             "links": nested[:5],
         }
-    except requests.RequestException:
+    except (requests.RequestException, ValueError, LookupError):
         return {}
 
 
-def search_and_crawl_web(query: str, max_results: int = 3) -> List[Dict[str, object]]:
+def search_and_crawl_web(query: str, max_results: int = 3, *, career=False) -> List[Dict[str, object]]:
     """Search DuckDuckGo HTML for sparse reels and crawl the top public result pages."""
     query = (query or "").strip()
     if len(query) < 3:
@@ -346,7 +388,7 @@ def search_and_crawl_web(query: str, max_results: int = 3) -> List[Dict[str, obj
                 break
         crawled = []
         for target in urls:
-            info = crawl_url(target, max_chars=1500)
+            info = crawl_url(target, max_chars=8000, career=True) if career else crawl_url(target, max_chars=1500)
             if info:
                 crawled.append(info)
         return crawled
