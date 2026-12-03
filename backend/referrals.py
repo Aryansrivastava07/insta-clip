@@ -1,20 +1,23 @@
-"""Find company HRs & senior employees via public LinkedIn search and draft copy-ready referral messages."""
+"""Find company HRs & senior employees across Gemini Search Grounding, GitHub, company pages, and LinkedIn search."""
 from concurrent.futures import ThreadPoolExecutor
 from html import unescape
 from html.parser import HTMLParser
 import json
+import logging
 import os
 import re
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 import requests
 
+LOG = logging.getLogger(__name__)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
 LINKEDIN_PROFILE_RE = re.compile(r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/([A-Za-z0-9_.-]+)", re.I)
 HR_KEYWORDS_RE = re.compile(r"\b(?:hr|human resources|recruit(?:er|ing|ment)|talent|people|staffing|sourcer)\b", re.I)
+COMPANY_NOISE_RE = re.compile(r"\b(?:inc|llc|ltd|corp|co|pvt|private|limited|technologies|tech)\b", re.I)
 
 
 class _DDGResultParser(HTMLParser):
@@ -81,15 +84,133 @@ def _parse_linkedin_title(raw_title: str, company: str) -> tuple[str, str]:
     return name[:80], title[:120]
 
 
+def _linkedin_person_search_url(name: str, company: str) -> str:
+    return f"https://www.linkedin.com/search/results/people/?keywords={quote_plus(f'{name} {company}'.strip())}"
+
+
+def _resolve_grounding_uri(uri: str) -> str:
+    if not uri:
+        return ""
+    if LINKEDIN_PROFILE_RE.match(uri):
+        return uri
+    if "vertexaisearch.cloud.google.com" in uri:
+        try:
+            r = requests.head(uri, allow_redirects=False, timeout=4)
+            loc = r.headers.get("Location") or ""
+            if LINKEDIN_PROFILE_RE.match(loc):
+                return loc
+        except requests.RequestException:
+            pass
+    return ""
+
+
+def _search_linkedin_via_gemini_grounding(company: str, role: str, gemini_api_key: str | None) -> list[dict]:
+    """Use Gemini live Google Search Grounding to retrieve real LinkedIn HR & senior profiles."""
+    api_key = (gemini_api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return []
+    try:
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            f'Search Google (site:linkedin.com/in/) for real people currently working at "{company}": '
+            f'up to 3 Recruiters/HR/Talent Acquisition specialists and up to 4 Senior Engineers, Tech Leads, '
+            f'or Engineering Managers (related to {role or "engineering"}). '
+            f'Return ONLY a JSON array of objects with keys: "name", "title", "category" ("HR / Recruiter" or "Senior / Team"), "linkedin_url". '
+            f'Only include real people found in search results.'
+        )
+        res = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())]),
+        )
+    except Exception as exc:
+        LOG.info("Gemini Grounding people search unavailable: %s", exc)
+        return []
+
+    contacts: list[dict] = []
+    seen_keys: set[str] = set()
+
+    # 1. Inspect verified Google Search grounding chunks first
+    try:
+        cand = res.candidates[0] if getattr(res, "candidates", None) else None
+        gm = getattr(cand, "grounding_metadata", None)
+        chunks = getattr(gm, "grounding_chunks", []) if gm else []
+        for ch in chunks or []:
+            web = getattr(ch, "web", None)
+            if not web:
+                continue
+            title_raw = (getattr(web, "title", "") or "").strip()
+            uri = (getattr(web, "uri", "") or "").strip()
+            resolved = _resolve_grounding_uri(uri)
+            if "linkedin" not in title_raw.lower() and not resolved:
+                continue
+            name, role_title = _parse_linkedin_title(title_raw, company)
+            if not name or name.lower() in ("linkedin", "team member", company.lower()):
+                continue
+            category = "HR / Recruiter" if HR_KEYWORDS_RE.search(f"{role_title} {title_raw}") else "Senior / Team"
+            match = LINKEDIN_PROFILE_RE.match(resolved)
+            li_url = f"https://www.linkedin.com/in/{match.group(1)}/" if match else _linkedin_person_search_url(name, company)
+            key = name.casefold()
+            if key not in seen_keys:
+                seen_keys.add(key)
+                contacts.append({
+                    "name": name,
+                    "title": role_title or category,
+                    "category": category,
+                    "linkedin_url": li_url,
+                    "snippet": f"Found via Google Search at {company}",
+                })
+    except Exception:
+        pass
+
+    # 2. Parse grounded JSON response for structured names/titles/URLs
+    try:
+        raw = (res.text or "").strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw)
+        items = json.loads(raw)
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = (item.get("name") or "").strip()[:80]
+                if not name:
+                    continue
+                key = name.casefold()
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                role_title = (item.get("title") or "").strip()[:120]
+                raw_url = (item.get("linkedin_url") or "").strip()
+                match = LINKEDIN_PROFILE_RE.match(raw_url)
+                li_url = f"https://www.linkedin.com/in/{match.group(1)}/" if match else _linkedin_person_search_url(name, company)
+                cat_raw = (item.get("category") or "").strip()
+                category = "HR / Recruiter" if ("hr" in cat_raw.lower() or HR_KEYWORDS_RE.search(role_title)) else "Senior / Team"
+                contacts.append({
+                    "name": name,
+                    "title": role_title or category,
+                    "category": category,
+                    "linkedin_url": li_url,
+                    "snippet": f"Google Search result for {company}",
+                })
+    except Exception:
+        pass
+
+    return contacts[:8]
+
+
 def _search_linkedin_people(query: str, default_category: str, company: str, limit: int = 5) -> list[dict]:
     try:
         res = requests.get(
             "https://html.duckduckgo.com/html/",
             params={"q": query},
             headers={"User-Agent": USER_AGENT},
-            timeout=9,
+            timeout=7,
         )
-        if not res.ok or not isinstance(res.text, str):
+        if not res.ok or res.status_code == 202 or not isinstance(res.text, str):
             return []
     except requests.RequestException:
         return []
@@ -124,11 +245,73 @@ def _search_linkedin_people(query: str, default_category: str, company: str, lim
     return contacts
 
 
+def _search_github_company_people(company: str, role: str = "", limit: int = 5) -> list[dict]:
+    """Query GitHub public profiles for real engineers/leads who work at the target company."""
+    clean_comp = COMPANY_NOISE_RE.sub("", company or "").strip()
+    if len(clean_comp) < 2:
+        return []
+    comp_cf = clean_comp.casefold()
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    candidates: list[dict] = []
+
+    try:
+        res = requests.get(
+            "https://api.github.com/search/users",
+            params={"q": f'"{clean_comp}" in:company,bio type:user', "per_page": 8},
+            headers=headers,
+            timeout=7,
+        )
+        if res.ok:
+            payload = res.json()
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return []
+            def fetch_profile(item):
+                if not isinstance(item, dict) or not item.get("url"):
+                    return None
+                try:
+                    u = requests.get(item["url"], headers=headers, timeout=5)
+                    data = u.json() if u.ok else None
+                    return data if isinstance(data, dict) else None
+                except Exception:
+                    return None
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                profiles = [p for p in pool.map(fetch_profile, items[:6]) if isinstance(p, dict)]
+
+            for prof in profiles:
+                if prof.get("type") and prof.get("type") != "User":
+                    continue
+                name = (prof.get("name") or "").strip()
+                if not name:
+                    continue
+                prof_company = (prof.get("company") or "").strip()
+                bio = (prof.get("bio") or "").strip()
+                if comp_cf not in f"{prof_company} {bio}".casefold():
+                    continue
+                blog = (prof.get("blog") or "").strip()
+                li_match = LINKEDIN_PROFILE_RE.search(f"{blog} {bio}")
+                li_url = f"https://www.linkedin.com/in/{li_match.group(1)}/" if li_match else _linkedin_person_search_url(name, clean_comp)
+                title = (bio.splitlines()[0][:100] if bio else f"Engineer @ {prof_company or clean_comp}")
+                category = "HR / Recruiter" if HR_KEYWORDS_RE.search(title) else "Senior / Team"
+                candidates.append({
+                    "name": name[:80],
+                    "title": title,
+                    "category": category,
+                    "linkedin_url": li_url,
+                    "snippet": f"GitHub: @{prof.get('login', '')}" + (f" · {prof.get('email')}" if prof.get("email") else ""),
+                })
+                if len(candidates) >= limit:
+                    break
+    except Exception:
+        pass
+    return candidates
+
+
 def build_linkedin_search_links(company: str, role: str = "") -> dict[str, str]:
-    clean_company = (company or "").strip()
-    role_hint = re.sub(r"[^a-zA-Z0-9 +/#-]", "", (role or "").strip()).split(",")[0][:40]
-    hr_q = quote_plus(f"{clean_company} recruiter OR talent acquisition OR HR")
-    senior_q = quote_plus(f"{clean_company} senior {role_hint or 'engineer'} OR manager")
+    clean_company = re.sub(r"[^\w .&+-]", "", (company or "").strip())
+    role_hint = re.sub(r"[^\w +/#-]", "", (role or "").strip()).split(",")[0].strip()[:40]
+    hr_q = quote_plus(f"{clean_company} recruiter OR talent acquisition OR HR".strip())
+    senior_q = quote_plus(f"{clean_company} senior {role_hint or 'engineer'} OR manager".strip())
     return {
         "hr_search_url": f"https://www.linkedin.com/search/results/people/?keywords={hr_q}",
         "seniors_search_url": f"https://www.linkedin.com/search/results/people/?keywords={senior_q}",
@@ -218,7 +401,6 @@ Return strict JSON:
         except Exception:
             pass
 
-    # Clean deterministic template fallback
     skill_line = f" with hands-on experience in {cand['skills']}" if cand["skills"] else ""
     link_line = f"\nRole link: {posting}" if posting else ""
     portfolio_line = f"\nProfile: {cand['linkedin'] or cand['website']}" if (cand["linkedin"] or cand["website"]) else ""
@@ -250,7 +432,7 @@ def find_company_referrals(
     parsed_resume: dict | None = None,
     gemini_api_key: str | None = None,
 ) -> dict:
-    """Find HRs & seniors at the target company on LinkedIn and generate ready-to-copy referral messages."""
+    """Find HRs & seniors at the target company and generate ready-to-copy referral messages."""
     company = (job.get("company") or "").strip()
     role = (job.get("role") or "").strip()
     if not company or company.casefold() in ("unknown", "unspecified", "company unspecified"):
@@ -262,25 +444,32 @@ def find_company_referrals(
             **drafts,
         }
 
-    role_hint = re.sub(r"[^a-zA-Z0-9 ]", " ", role).split()
+    role_hint = re.sub(r"[^\w ]", " ", role).split()
     role_kw = next((w for w in role_hint if len(w) > 2 and w.lower() not in {"senior", "junior", "intern", "lead"}), "")
 
     hr_query = f'site:linkedin.com/in/ "{company}" (HR OR Recruiter OR "Talent Acquisition" OR "People")'
     senior_query = f'site:linkedin.com/in/ "{company}" ("Engineering Manager" OR "Senior" OR "Tech Lead" OR "Staff" OR "Principal" {role_kw})'.strip()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # Run DDG HTML, Gemini Google Search Grounding, and GitHub Company Lookup in parallel
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_hr = pool.submit(_search_linkedin_people, hr_query, "HR / Recruiter", company, 4)
         f_sr = pool.submit(_search_linkedin_people, senior_query, "Senior / Team", company, 5)
+        f_gem = pool.submit(_search_linkedin_via_gemini_grounding, company, role, gemini_api_key)
+        f_gh = pool.submit(_search_github_company_people, company, role, 5)
         hr_contacts = f_hr.result()
         sr_contacts = f_sr.result()
+        gem_contacts = f_gem.result()
+        gh_contacts = f_gh.result()
 
-    # Merge & deduplicate preserving HR + Seniors mix
     merged: list[dict] = []
-    seen_urls: set[str] = set()
-    for person in hr_contacts + sr_contacts:
-        if person["linkedin_url"] in seen_urls:
+    seen_keys: set[str] = set()
+    for person in hr_contacts + sr_contacts + gem_contacts + gh_contacts:
+        url_key = person["linkedin_url"].lower()
+        name_key = person["name"].casefold()
+        if url_key in seen_keys or name_key in seen_keys:
             continue
-        seen_urls.add(person["linkedin_url"])
+        seen_keys.add(url_key)
+        seen_keys.add(name_key)
         merged.append(person)
 
     top_contact = merged[0] if merged else None

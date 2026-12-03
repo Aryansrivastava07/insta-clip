@@ -483,7 +483,10 @@ function renderJobDetail(lead) {
         <textarea id="emailBodyInput" rows="6" class="draft-textarea"></textarea>
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
           <span id="emailAttachInfo" class="help-text"></span>
-          <button type="button" class="btn btn-primary btn-sm" id="sendAppEmailBtn" onclick="sendApplicationEmailNow('${escapeHtml(lead.id)}')">Send Email with Resume</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <a id="openInGmailBtn" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noopener noreferrer" onclick="updateGmailLink()">Open in Gmail ↗</a>
+            <button type="button" class="btn btn-primary btn-sm" id="sendAppEmailBtn" onclick="sendApplicationEmailNow('${escapeHtml(lead.id)}')">Send Email with Resume</button>
+          </div>
         </div>
       </div>
     </section>
@@ -511,14 +514,23 @@ function renderJobDetail(lead) {
 
 function renderReferralsInner(lead) {
   const refs = lead.referrals;
-  const company = lead.job?.company || "company";
+  const rawCompany = (lead.job?.company || "").trim();
+  const missingCompany = !rawCompany || /^(?:unknown|unspecified|company unspecified)$/i.test(rawCompany);
+  const company = missingCompany ? "" : rawCompany;
   const role = lead.job?.role || "";
-  const fallbackHrUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(company + " recruiter OR HR OR talent acquisition")}`;
-  const fallbackSrUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(company + " senior " + role)}`;
+  const companyMissingBox = missingCompany ? `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <input id="leadCompanyInput" placeholder="Set company name for LinkedIn search (e.g. Stripe)" style="flex:1 1 200px;background:var(--bg-surface);border:1px solid var(--border);border-radius:7px;padding:6px 10px;color:var(--text-main);font:inherit;font-size:12.5px;">
+      <button type="button" class="btn btn-secondary btn-sm" onclick="saveLeadCompany('${escapeHtml(lead.id)}')">Save Company</button>
+    </div>
+  ` : "";
+  const fallbackHrUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent((company ? company + " " : "") + "recruiter OR HR OR talent acquisition")}`;
+  const fallbackSrUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent((company ? company + " " : "") + "senior " + role)}`;
 
   if (!refs) {
     return `
-      <p class="help-text" style="margin-bottom:8px;">Click <strong>Find HR &amp; Seniors</strong> to pull LinkedIn contacts at ${escapeHtml(company)} and generate a personalized referral message you can copy in one click.</p>
+      ${companyMissingBox}
+      <p class="help-text" style="margin-bottom:8px;">Click <strong>Find HR &amp; Seniors</strong> to pull LinkedIn contacts${company ? ` at ${escapeHtml(company)}` : ""} and generate a personalized referral message you can copy in one click.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <a class="btn btn-secondary btn-sm" href="${fallbackHrUrl}" target="_blank" rel="noopener noreferrer">Search HRs on LinkedIn ↗</a>
         <a class="btn btn-secondary btn-sm" href="${fallbackSrUrl}" target="_blank" rel="noopener noreferrer">Search Seniors on LinkedIn ↗</a>
@@ -547,6 +559,7 @@ function renderReferralsInner(lead) {
   const messageValue = referralMode === "note" ? (refs.connection_note || "") : (refs.dm_message || "");
 
   return `
+    ${companyMissingBox}
     ${contactsHtml}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
       <a class="btn btn-secondary btn-sm" href="${escapeHtml(refs.hr_search_url || fallbackHrUrl)}" target="_blank" rel="noopener noreferrer">Browse HRs on LinkedIn ↗</a>
@@ -626,6 +639,17 @@ async function copyReferralDraft() {
   }
 }
 
+async function saveLeadCompany(leadId) {
+  const val = (document.getElementById("leadCompanyInput")?.value || "").trim();
+  if (!val) return showToast("Enter a company name first.");
+  try {
+    await changeLeadById(leadId, "company", {value: val});
+    await fetchReferrals(leadId, true);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 async function saveLeadEmail(leadId) {
   const value = document.getElementById("leadContactEmail").value.trim();
   try {
@@ -654,9 +678,19 @@ async function loadEmailDraft(leadId) {
       ? `Attaching: ${data.resume_filename}`
       : "No resume uploaded yet — upload in Resume & Auto tab.";
     composer.classList.remove("hidden");
+    updateGmailLink();
   } catch (err) {
     showToast(err.message);
   }
+}
+
+function updateGmailLink() {
+  const link = document.getElementById("openInGmailBtn");
+  if (!link) return;
+  const to = (document.getElementById("leadContactEmail")?.value || "").trim();
+  const su = (document.getElementById("emailSubjectInput")?.value || "").trim();
+  const body = (document.getElementById("emailBodyInput")?.value || "").trim();
+  link.href = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(to)}&su=${encodeURIComponent(su)}&body=${encodeURIComponent(body)}`;
 }
 
 async function sendApplicationEmailNow(leadId) {
@@ -673,7 +707,11 @@ async function sendApplicationEmailNow(leadId) {
       body: JSON.stringify({to_email, subject, body})
     });
     const data = await res.json();
-    showToast(`Application emailed to ${data.to_email}!`);
+    if (data.status === "queued") {
+      showToast(data.message || `Queued for GitHub Actions mail runner (${data.to_email}).`);
+    } else {
+      showToast(`Application emailed to ${data.to_email}!`);
+    }
     await loadApplications();
   } catch (err) {
     showToast(err.message);

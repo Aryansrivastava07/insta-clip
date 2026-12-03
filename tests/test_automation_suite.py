@@ -227,7 +227,7 @@ class AutomationSuiteTests(unittest.TestCase):
             def send_message(self, msg):
                 sent_messages.append(msg)
 
-        with patch.object(resume_manager.smtplib, "SMTP", FakeSMTP):
+        with patch.object(resume_manager, "_IPv4SMTP", FakeSMTP):
             sent_count = resume_manager.auto_email_prospects(self.uid, "2026-12-03")
             # Second call deduplicates and sends 0
             sent_again = resume_manager.auto_email_prospects(self.uid, "2026-12-03")
@@ -244,3 +244,62 @@ class AutomationSuiteTests(unittest.TestCase):
         lead = store.read(self.uid)[1]["leads"]["lead-auto"]
         self.assertEqual(lead["status"], "Filed")
         self.assertEqual(lead["confirmation"], "Auto-emailed hiring@orbitai.example")
+
+    def test_external_runner_queues_email_on_errno_101_and_sends_later(self):
+        resume_b64 = base64.b64encode(b"%PDF-1.4 resume").decode("ascii")
+        store.modify(self.uid, lambda s: s.update(
+            smtp={"host": "smtp.gmail.com", "port": 587, "user": "asha@gmail.com", "password": "pw", "from_email": "asha@gmail.com"},
+            profile={"First Name": "Asha", "Email": "asha@gmail.com", "Resume": "Python engineer"},
+            resume_file={"filename": "Asha.pdf", "mime_type": "application/pdf", "size": 15, "content_b64": resume_b64},
+            leads={
+                "lead-q": {
+                    "id": "lead-q",
+                    "sources": {},
+                    "posting": "",
+                    "status": "Open",
+                    "job": {"company": "Company unspecified", "role": "Software Engineer 1", "location": "Remote"},
+                    "answers": {},
+                    "questions": [],
+                    "snooze": "",
+                    "applied": "",
+                    "confirmation": "",
+                    "resume": "",
+                }
+            },
+        ))
+
+        # Test updating company inline
+        edit_res = self.api.post("/api/applications/lead-q/edit", json={"action": "company", "value": "Stripe"})
+        self.assertEqual(edit_res.status_code, 200)
+        self.assertEqual(store.read(self.uid)[1]["leads"]["lead-q"]["job"]["company"], "Stripe")
+
+        # Simulate Render Free Tier Errno 101 network block during direct send -> should queue for external runner
+        with patch.dict(os.environ, {"JOB_SCHEDULER": "external", "JOB_WORKFLOW_TOKEN": ""}), \
+             patch.object(apps_mod, "send_application_email", side_effect=OSError(101, "Network is unreachable")):
+            res = self.api.post("/api/applications/lead-q/send-email", json={
+                "to_email": "jobs@stripe.com",
+                "subject": "Application for Software Engineer 1",
+                "body": "Hello Stripe team, please find my resume attached.",
+            })
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["status"], "queued")
+        queued_lead = store.read(self.uid)[1]["leads"]["lead-q"]
+        self.assertEqual(queued_lead["queued_email"]["to_email"], "jobs@stripe.com")
+
+        # Now external runner (GitHub Actions) processes queued email
+        sent_msgs = []
+        class FakeSMTP:
+            def __init__(self, *a, **kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def starttls(self, **kw): pass
+            def login(self, u, p): pass
+            def send_message(self, msg): sent_msgs.append(msg)
+
+        with patch.object(resume_manager, "_IPv4SMTP", FakeSMTP):
+            sent = resume_manager.process_queued_application_emails(self.uid)
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(sent_msgs), 1)
+        done_lead = store.read(self.uid)[1]["leads"]["lead-q"]
+        self.assertEqual(done_lead["status"], "Filed")
+        self.assertNotIn("queued_email", done_lead)

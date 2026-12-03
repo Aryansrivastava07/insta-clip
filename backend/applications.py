@@ -38,6 +38,7 @@ from resume_manager import (
     auto_email_prospects,
     draft_application_email,
     parse_resume,
+    process_queued_application_emails,
     save_resume_to_workspace,
     send_application_email,
     smtp_sender_ready,
@@ -589,7 +590,7 @@ def preferences(req: Preferences, user=Depends(get_current_user)):
 
 
 class Edit(BaseModel):
-    action: Literal["posting", "answer", "snooze", "resume", "filed", "skip", "check", "contact_email"]
+    action: Literal["posting", "answer", "snooze", "resume", "filed", "skip", "check", "contact_email", "company"]
     value: str = Field(default="", max_length=12000)
     label: str = Field(default="", max_length=300)
     remember: bool = False
@@ -604,11 +605,17 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
         raise HTTPException(422, "Enter an HTTPS link to the employer posting.")
     if req.action == "contact_email" and value and not EMAIL_FIND_RE.fullmatch(value):
         raise HTTPException(422, "Enter a valid hiring contact email address.")
+    if req.action == "company" and not value:
+        raise HTTPException(422, "Enter a company name.")
     def change(s):
         lead = s.get("leads", {}).get(key)
         if not lead:
             raise HTTPException(404, "Application not found.")
         lead.pop("automation_note", None)
+        if req.action == "company":
+            lead.setdefault("job", {})["company"] = value[:200]
+            lead.pop("referrals", None)
+            return False
         if req.action == "contact_email":
             if value:
                 lead["contact_email"] = value.lower()
@@ -807,6 +814,7 @@ def send_app_email(key: str, req: SendAppEmailReq, user=Depends(get_current_user
     if not smtp_sender_ready(state):
         raise HTTPException(422, "Configure your sender SMTP credentials (e.g. Gmail App Password) in Resume & Auto first.")
 
+    resume_name = (state.get("resume_file") or {}).get("filename") or "Resume text"
     try:
         send_application_email(
             to_email=to_email,
@@ -816,15 +824,53 @@ def send_app_email(key: str, req: SendAppEmailReq, user=Depends(get_current_user
             resume_file=state.get("resume_file"),
             smtp_config=state.get("smtp"),
         )
+    except OSError as exc:
+        if os.getenv("JOB_SCHEDULER") == "external":
+            def queue_it(s):
+                cur = s.get("leads", {}).get(key)
+                if cur:
+                    cur["contact_email"] = to_email
+                    cur["queued_email"] = {
+                        "to_email": to_email,
+                        "subject": req.subject.strip(),
+                        "body": req.body.strip(),
+                        "status": "queued",
+                        "queued_at": datetime.now(IST).isoformat(),
+                    }
+                    cur["automation_note"] = f"Email to {to_email} queued for external GitHub Actions runner."
+            modify(uid, queue_it)
+            repo = os.getenv("JOB_WORKFLOW_REPO", "")
+            token = os.getenv("JOB_WORKFLOW_TOKEN")
+            if token and re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+                try:
+                    requests.post(
+                        f"https://api.github.com/repos/{repo}/actions/workflows/job-reminders.yml/dispatches",
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={"ref": os.getenv("JOB_WORKFLOW_REF", "main"), "inputs": {"task": "test-email"}},
+                        timeout=10,
+                        allow_redirects=False,
+                    )
+                except requests.RequestException:
+                    pass
+            return {
+                "status": "queued",
+                "to_email": to_email,
+                "resume": resume_name,
+                "message": f"Queued for external runner (host blocked direct SMTP port: {exc}). Or use Open in Gmail for instant send!",
+            }
+        raise HTTPException(
+            502,
+            f"SMTP network error ({exc}). Your cloud host may block outbound SMTP ports 587/465 — click 'Open in Gmail' to send immediately.",
+        )
     except Exception as exc:
         raise HTTPException(502, f"Email could not be sent: {exc}")
 
     day = today()
-    resume_name = (state.get("resume_file") or {}).get("filename") or "Resume text"
 
     def finish(s):
         cur = s.get("leads", {}).get(key)
         if cur:
+            cur.pop("queued_email", None)
             cur.update(
                 contact_email=to_email,
                 status="Filed",

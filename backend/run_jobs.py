@@ -10,6 +10,7 @@ def run(task):
     from application_store import account_ids, read
     from applications import IST, tick, process_test_email
     from database import db_get_user_by_id, init_db
+    from resume_manager import process_queued_application_emails
     from fastapi import HTTPException
     def sync_inbox(*, user):
         from main import sync_inbox as sync
@@ -28,6 +29,13 @@ def run(task):
                 except Exception as error:
                     failures += 1
                     print(f"Test email failed for account {uid} ({type(error).__name__}).")
+            try:
+                queued_sent = process_queued_application_emails(uid)
+                if queued_sent:
+                    print(f"Account {uid}: sent {queued_sent} queued application email(s).")
+            except Exception as error:
+                failures += 1
+                print(f"Queued application email failed for account {uid} ({type(error).__name__}).")
             if task != "test-email" and state.get("enabled"):
                 enabled += 1
                 tick(db_get_user_by_id(uid), now, sync_inbox, task=task)

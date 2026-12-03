@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import smtplib
+import socket
 import ssl
 import zipfile
 from defusedxml import ElementTree as SafeET
@@ -368,6 +369,56 @@ Return strict JSON:
     return {"subject": subject[:180], "body": body}
 
 
+class _IPv4SMTP(smtplib.SMTP):
+    """Connect preferring IPv4 to avoid Errno 101 on hosts without IPv6 routing."""
+    def _get_socket(self, host, port, timeout):
+        last_err = None
+        for family in (socket.AF_INET, socket.AF_UNSPEC):
+            try:
+                infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                last_err = exc
+                continue
+            for af, socktype, proto, _canon, sa in infos:
+                sock = None
+                try:
+                    sock = socket.socket(af, socktype, proto)
+                    if timeout is not None:
+                        sock.settimeout(timeout)
+                    sock.connect(sa)
+                    return sock
+                except OSError as exc:
+                    last_err = exc
+                    if sock is not None:
+                        sock.close()
+        raise last_err or OSError(f"Could not connect to {host}:{port}")
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    """SSL SMTP preferring IPv4 while preserving original hostname for TLS SNI."""
+    def _get_socket(self, host, port, timeout):
+        last_err = None
+        for family in (socket.AF_INET, socket.AF_UNSPEC):
+            try:
+                infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                last_err = exc
+                continue
+            for af, socktype, proto, _canon, sa in infos:
+                sock = None
+                try:
+                    sock = socket.socket(af, socktype, proto)
+                    if timeout is not None:
+                        sock.settimeout(timeout)
+                    sock.connect(sa)
+                    return self.context.wrap_socket(sock, server_hostname=self._host)
+                except OSError as exc:
+                    last_err = exc
+                    if sock is not None:
+                        sock.close()
+        raise last_err or OSError(f"Could not connect to {host}:{port}")
+
+
 def send_application_email(
     to_email: str,
     subject: str,
@@ -419,14 +470,87 @@ def send_application_email(
         )
 
     context = ssl.create_default_context()
-    conn_cls = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
-    tls_kwargs = {"context": context} if port == 465 else {}
-    with conn_cls(host, port, timeout=20, **tls_kwargs) as smtp:
-        if port != 465:
-            smtp.starttls(context=context)
-        if user:
-            smtp.login(user, password)
-        smtp.send_message(msg)
+    ports_to_try = [port] + ([465] if port == 587 else [587] if port == 465 else [])
+    last_net_err = None
+    for idx, try_port in enumerate(ports_to_try):
+        conn_cls = _IPv4SMTP_SSL if try_port == 465 else _IPv4SMTP
+        tls_kwargs = {"context": context} if try_port == 465 else {}
+        try:
+            with conn_cls(host, try_port, timeout=15, **tls_kwargs) as smtp:
+                if try_port != 465:
+                    smtp.starttls(context=context)
+                if user:
+                    smtp.login(user, password)
+                smtp.send_message(msg)
+                return
+        except OSError as exc:
+            last_net_err = exc
+            if idx + 1 < len(ports_to_try):
+                continue
+            raise
+    if last_net_err:
+        raise last_net_err
+
+
+def process_queued_application_emails(uid: int) -> int:
+    """Send any application emails queued while running on a host with blocked SMTP ports."""
+    state = read(uid)[1]
+    if not smtp_sender_ready(state):
+        return 0
+    profile = state.get("profile", {})
+    resume_file = state.get("resume_file")
+    smtp_cfg = state.get("smtp")
+    sent = 0
+    for key, lead in list(state.get("leads", {}).items()):
+        queued = lead.get("queued_email")
+        if not queued or queued.get("status") not in ("queued", None):
+            continue
+        to_email = (queued.get("to_email") or "").strip().lower()
+        if not to_email:
+            continue
+        def claim(s):
+            cur = s.get("leads", {}).get(key)
+            if not cur or not cur.get("queued_email") or cur["queued_email"].get("status") == "sending":
+                return False
+            cur["queued_email"]["status"] = "sending"
+            return True
+        if not modify(uid, claim):
+            continue
+        try:
+            send_application_email(
+                to_email=to_email,
+                subject=queued.get("subject") or "Job Application",
+                body=queued.get("body") or "",
+                profile=profile,
+                resume_file=resume_file,
+                smtp_config=smtp_cfg,
+            )
+            day = datetime.now(IST).date().isoformat()
+            resume_name = (resume_file or {}).get("filename") or "Resume text"
+            def finish_ok(s):
+                cur = s.get("leads", {}).get(key)
+                if cur:
+                    cur.pop("queued_email", None)
+                    cur.update(
+                        contact_email=to_email,
+                        status="Filed",
+                        applied=cur.get("applied") or day,
+                        confirmation=f"Emailed {to_email}",
+                        email_sent_at=datetime.now(IST).isoformat(),
+                        resume=resume_name,
+                        automation_note="",
+                    )
+            modify(uid, finish_ok)
+            sent += 1
+        except Exception as exc:
+            LOG.warning("Queued application email failed for %s: %s", key, exc)
+            def finish_err(s):
+                cur = s.get("leads", {}).get(key)
+                if cur and cur.get("queued_email"):
+                    cur["queued_email"]["status"] = "queued"
+                    cur["automation_note"] = f"Email runner error ({type(exc).__name__})."
+            modify(uid, finish_err)
+    return sent
 
 
 def auto_email_prospects(uid: int, day: str, gemini_api_key: str | None = None, max_per_run: int = 3) -> int:
