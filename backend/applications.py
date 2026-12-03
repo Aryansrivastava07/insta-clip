@@ -1,4 +1,5 @@
 """Job discovery, held application drafts and the morning reminder."""
+import base64
 import csv
 import hashlib
 import io
@@ -29,7 +30,18 @@ from career_jobs import crawl_career_sites, rank_matches
 from database import db_get_user_by_id, db_get_user_reels
 from jobs import job_for_reel
 from job_automation import PROFILE_FIELDS, apply_matches, form_answer, import_boards
-from job_crawler import fetch_daily_forum_jobs, find_employer_posting, normalize_gh_url, parse_gh_parts, valid_https_url
+from job_crawler import extract_hiring_email, fetch_daily_forum_jobs, find_employer_posting, normalize_gh_url, parse_gh_parts, valid_https_url
+from referrals import draft_referral_messages, find_company_referrals
+from resume_manager import (
+    EMAIL_FIND_RE,
+    MAX_RESUME_BYTES,
+    auto_email_prospects,
+    draft_application_email,
+    parse_resume,
+    save_resume_to_workspace,
+    send_application_email,
+    smtp_sender_ready,
+)
 
 router = APIRouter(prefix="/api/applications")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -67,11 +79,12 @@ def discover(uid):
         posting = next((u for u in urls if valid_url(u)), "")
         if GH.fullmatch(posting):
             posting = posting.split("?")[0].split("#")[0].rstrip("/")
-        candidates.append((reel, job, posting))
+        contact_email = extract_hiring_email(instructions, caption, reel.get("on_screen_text") or "", reel.get("summary") or "")
+        candidates.append((reel, job, posting, contact_email))
 
     def merge(state):
         leads = state.setdefault("leads", {})
-        for reel, job, posting in candidates:
+        for reel, job, posting, contact_email in candidates:
             key = reel["reel_id"]
             existing = next((v for v in leads.values() if key in v["sources"] or
                              (posting and v["posting"] == posting)), None)
@@ -80,10 +93,13 @@ def discover(uid):
                 existing["job"].update(job)
                 if not existing["posting"]:
                     existing["posting"] = posting
+                if contact_email and not existing.get("contact_email"):
+                    existing["contact_email"] = contact_email
                 continue
             leads[key] = {"id": key, "sources": {key: reel["reel_url"]}, "job": job, "posting": posting,
                           "status": "Open", "answers": {}, "questions": [], "snooze": "", "applied": "",
-                          "confirmation": "", "resume": ""}
+                          "confirmation": "", "resume": "",
+                          **({"contact_email": contact_email} if contact_email else {})}
     modify(uid, merge)
 
 
@@ -195,7 +211,13 @@ def import_forum_jobs(uid, resolve_links=True):
     prefs = state.get("automation", {})
     if not prefs.get("forums_enabled", True):
         return {"added": 0, "forums_checked": 0, "unavailable": []}
-    report = fetch_daily_forum_jobs(prefs, profile_skills=prefs.get("skills", ""), limit=15, resolve_links=resolve_links)
+    report = fetch_daily_forum_jobs(
+        prefs,
+        profile_skills=prefs.get("skills", ""),
+        limit=25,
+        resolve_links=resolve_links,
+        resume_text=state.get("profile", {}).get("Resume", ""),
+    )
     store_openings(report.get("openings", []), today())
     if not report["jobs"]:
         return {"added": 0, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
@@ -236,6 +258,7 @@ def import_forum_jobs(uid, resolve_links=True):
                 "applied": "",
                 "confirmation": "",
                 "resume": "",
+                **({"contact_email": item["contact_email"]} if item.get("contact_email") else {}),
             }
             if item["board"] and item["board_id"]:
                 lead.update(board=item["board"], board_id=item["board_id"], board_open=True, board_job=dict(job))
@@ -276,6 +299,8 @@ def merge_career_matches(state, items):
         if lead.get("discovered_by") == "career site":
             lead.update(job={k: item[k] for k in ("role", "company", "location", "skills", "deadline")},
                         excerpt=item["excerpt"], forum_url=item["source"])
+            if item.get("contact_email") and not lead.get("contact_email"):
+                lead["contact_email"] = item["contact_email"]
         lead.update(match_rank=position, match_reasons=reasons)
     return added
 
@@ -319,6 +344,8 @@ def prepare(uid, *, career_search=False):
                 LOG.info("Posting questions unavailable for account %s", uid)
 
     apply_matches(uid, today(), report["unavailable"])
+    user_row = db_get_user_by_id(uid) or {}
+    auto_email_prospects(uid, today(), gemini_api_key=user_row.get("gemini_api_key"))
 
 
 def smtp_ready():
@@ -350,10 +377,22 @@ def record_sync(uid):
 def snapshot(uid, user):
     state = read(uid)[1]
     profile = state.get("profile", {})
+    resume_file = state.get("resume_file")
+    smtp_cfg = state.get("smtp") or {}
     return {"enabled": state.get("enabled", False), "email": state.get("email", ""), "smtp_ready": smtp_ready(),
+            "smtp_configured": smtp_sender_ready(state),
+            "smtp_sender": {
+                "host": smtp_cfg.get("host", ""),
+                "port": smtp_cfg.get("port", 587),
+                "user": smtp_cfg.get("user", ""),
+                "from_email": smtp_cfg.get("from_email", ""),
+                "has_password": bool(smtp_cfg.get("password")),
+            },
             **reminder_status(state), "digest": state.get("digest", ""),
             "sheet": sheet_id(user), "sheet_note": state.get("sheet_note", ""),
             "automation": state.get("automation", {}), "profile_fields": PROFILE_FIELDS,
+            "parsed_resume": state.get("parsed_resume", {}),
+            "resume_file": {k: v for k, v in resume_file.items() if k != "content_b64"} if resume_file else None,
             "discovery": discovery_status(state),
             "profile": profile, "due": len(due_leads(state, today())),
             "leads": [dict(v, filled_answers={q["label"]: form_answer(q, v, profile) for q in v["questions"]}, action=next_action(v, profile)) for v in state.get("leads", {}).values()]}
@@ -399,6 +438,13 @@ class ApplicantSettings(BaseModel):
     skills: str = Field(default="", max_length=300)
     forums_enabled: bool = True
     submit: bool = False
+    auto_email_apply: bool = False
+    auto_email_max: int = Field(default=3, ge=1, le=10)
+    smtp_host: str = Field(default="", max_length=120)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str = Field(default="", max_length=254)
+    smtp_password: str = Field(default="", max_length=256)
+    smtp_from: str = Field(default="", max_length=254)
 
 
 @router.put("/profile")
@@ -422,8 +468,30 @@ def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
                 profile[key] = value.strip()
             else:
                 profile.pop(key, None)
-        s["automation"] = dict(boards=boards, career_sites=sites, role=req.role.strip(), location=req.location.strip(),
-                               skills=req.skills.strip(), forums_enabled=req.forums_enabled, submit=req.submit)
+        s["automation"] = dict(
+            boards=boards,
+            career_sites=sites,
+            role=req.role.strip(),
+            location=req.location.strip(),
+            skills=req.skills.strip(),
+            forums_enabled=req.forums_enabled,
+            submit=req.submit,
+            auto_email_apply=req.auto_email_apply,
+            auto_email_max=req.auto_email_max,
+        )
+        if req.smtp_host.strip() or req.smtp_user.strip() or req.smtp_from.strip() or req.smtp_password:
+            smtp_cfg = s.setdefault("smtp", {})
+            if req.smtp_host.strip():
+                smtp_cfg["host"] = req.smtp_host.strip()
+            smtp_cfg["port"] = req.smtp_port
+            if req.smtp_user.strip():
+                smtp_cfg["user"] = req.smtp_user.strip()
+            if req.smtp_from.strip():
+                smtp_cfg["from_email"] = req.smtp_from.strip()
+            elif req.smtp_user.strip() and not smtp_cfg.get("from_email"):
+                smtp_cfg["from_email"] = req.smtp_user.strip()
+            if req.smtp_password:
+                smtp_cfg["password"] = req.smtp_password
     modify(user["id"], save)
     return {"saved": True}
 
@@ -521,7 +589,7 @@ def preferences(req: Preferences, user=Depends(get_current_user)):
 
 
 class Edit(BaseModel):
-    action: Literal["posting", "answer", "snooze", "resume", "filed", "skip", "check"]
+    action: Literal["posting", "answer", "snooze", "resume", "filed", "skip", "check", "contact_email"]
     value: str = Field(default="", max_length=12000)
     label: str = Field(default="", max_length=300)
     remember: bool = False
@@ -534,11 +602,19 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
     value = req.value.strip()
     if req.action == "posting" and not valid_url(value):
         raise HTTPException(422, "Enter an HTTPS link to the employer posting.")
+    if req.action == "contact_email" and value and not EMAIL_FIND_RE.fullmatch(value):
+        raise HTTPException(422, "Enter a valid hiring contact email address.")
     def change(s):
         lead = s.get("leads", {}).get(key)
         if not lead:
             raise HTTPException(404, "Application not found.")
         lead.pop("automation_note", None)
+        if req.action == "contact_email":
+            if value:
+                lead["contact_email"] = value.lower()
+            else:
+                lead.pop("contact_email", None)
+            return False
         if req.action == "posting":
             duplicate = next((v for v in s["leads"].values()
                               if v["id"] != key and v["posting"] == value), None)
@@ -573,6 +649,194 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
         except requests.RequestException:
             return {"message": "Posting saved. Questions could not be loaded yet."}
     return {"saved": True}
+
+
+class ResumeUploadReq(BaseModel):
+    filename: str = Field(default="resume.pdf", max_length=160)
+    mime_type: str = Field(default="application/pdf", max_length=120)
+    content_b64: str = Field(default="", max_length=6_000_000)
+    raw_text: str = Field(default="", max_length=60000)
+
+
+@router.post("/resume/upload")
+def upload_resume(req: ResumeUploadReq, user=Depends(get_current_user)):
+    uid = user["id"]
+    raw_bytes = None
+    if req.content_b64.strip():
+        try:
+            raw_bytes = base64.b64decode(req.content_b64.strip(), validate=True)
+        except Exception:
+            raise HTTPException(422, "Invalid resume file encoding.")
+        if len(raw_bytes) > MAX_RESUME_BYTES:
+            raise HTTPException(413, "Resume file must be 4 MB or smaller.")
+    if not raw_bytes and not req.raw_text.strip():
+        raise HTTPException(422, "Upload a PDF, DOCX, or TXT resume, or paste your resume text.")
+
+    parsed = parse_resume(
+        filename=req.filename,
+        raw_bytes=raw_bytes,
+        raw_text=req.raw_text,
+        gemini_api_key=user.get("gemini_api_key"),
+    )
+    if not (parsed.get("raw_text") or "").strip():
+        raise HTTPException(422, "Could not read text from that resume file. Try a text-based PDF, DOCX, or paste text.")
+    saved = save_resume_to_workspace(uid, req.filename, req.mime_type, raw_bytes, parsed)
+    return {"status": "success", **saved}
+
+
+@router.get("/resume/download")
+def download_resume(user=Depends(get_current_user)):
+    state = read(user["id"])[1]
+    resume_file = state.get("resume_file")
+    if not resume_file or not resume_file.get("content_b64"):
+        raise HTTPException(404, "No resume file stored yet.")
+    raw = base64.b64decode(resume_file["content_b64"])
+    filename = re.sub(r'[^A-Za-z0-9._-]', "_", resume_file.get("filename") or "resume.pdf")
+    return Response(
+        raw,
+        media_type=resume_file.get("mime_type") or "application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.delete("/resume")
+def delete_resume(user=Depends(get_current_user)):
+    def clear(s):
+        s.pop("resume_file", None)
+        s.pop("parsed_resume", None)
+    modify(user["id"], clear)
+    return {"deleted": True}
+
+
+class ReferralReq(BaseModel):
+    contact_index: int | None = None
+    refresh: bool = False
+
+
+@router.post("/{key}/referrals")
+def get_or_build_referrals(key: str, req: ReferralReq, user=Depends(get_current_user)):
+    uid = user["id"]
+    state = read(uid)[1]
+    lead = state.get("leads", {}).get(key)
+    if not lead:
+        raise HTTPException(404, "Application not found.")
+    profile = state.get("profile", {})
+    parsed_resume = state.get("parsed_resume")
+    gemini_key = user.get("gemini_api_key")
+
+    cached = lead.get("referrals")
+    if cached and not req.refresh:
+        contacts = cached.get("contacts") or []
+        if req.contact_index is not None and 0 <= req.contact_index < len(contacts):
+            drafts = draft_referral_messages(
+                lead.get("job") or {},
+                profile,
+                lead.get("posting", ""),
+                contacts[req.contact_index],
+                parsed_resume,
+                gemini_key,
+            )
+            result = {**cached, **drafts, "selected_index": req.contact_index}
+            modify(uid, lambda s: s.get("leads", {}).get(key, {}).update(referrals=result))
+            return result
+        return cached
+
+    result = find_company_referrals(
+        job=lead.get("job") or {},
+        profile=profile,
+        posting=lead.get("posting", ""),
+        parsed_resume=parsed_resume,
+        gemini_api_key=gemini_key,
+    )
+    result["updated_at"] = datetime.now(IST).isoformat()
+    result["selected_index"] = 0 if result.get("contacts") else None
+
+    def save(s):
+        cur = s.get("leads", {}).get(key)
+        if cur:
+            cur["referrals"] = result
+
+    modify(uid, save)
+    return result
+
+
+@router.post("/{key}/email-draft")
+def get_email_draft(key: str, user=Depends(get_current_user)):
+    state = read(user["id"])[1]
+    lead = state.get("leads", {}).get(key)
+    if not lead:
+        raise HTTPException(404, "Application not found.")
+    job = lead.get("job") or {}
+    to_email = (lead.get("contact_email") or job.get("contact_email") or "").strip()
+    draft = draft_application_email(
+        job=job,
+        profile=state.get("profile", {}),
+        parsed_resume=state.get("parsed_resume"),
+        posting=lead.get("posting", ""),
+        excerpt=lead.get("excerpt", ""),
+        gemini_api_key=user.get("gemini_api_key"),
+    )
+    resume_file = state.get("resume_file")
+    return {
+        "to_email": to_email,
+        "subject": draft["subject"],
+        "body": draft["body"],
+        "has_resume_file": bool(resume_file and resume_file.get("content_b64")),
+        "resume_filename": (resume_file or {}).get("filename") or ("Resume.txt" if state.get("profile", {}).get("Resume") else ""),
+        "smtp_configured": smtp_sender_ready(state),
+    }
+
+
+class SendAppEmailReq(BaseModel):
+    to_email: str = Field(..., max_length=254)
+    subject: str = Field(..., min_length=2, max_length=200)
+    body: str = Field(..., min_length=10, max_length=15000)
+
+
+@router.post("/{key}/send-email")
+def send_app_email(key: str, req: SendAppEmailReq, user=Depends(get_current_user)):
+    uid = user["id"]
+    to_email = req.to_email.strip().lower()
+    if not EMAIL_FIND_RE.fullmatch(to_email):
+        raise HTTPException(422, "Enter a valid recipient email address.")
+
+    state = read(uid)[1]
+    lead = state.get("leads", {}).get(key)
+    if not lead:
+        raise HTTPException(404, "Application not found.")
+    if not smtp_sender_ready(state):
+        raise HTTPException(422, "Configure your sender SMTP credentials (e.g. Gmail App Password) in Resume & Auto first.")
+
+    try:
+        send_application_email(
+            to_email=to_email,
+            subject=req.subject,
+            body=req.body,
+            profile=state.get("profile", {}),
+            resume_file=state.get("resume_file"),
+            smtp_config=state.get("smtp"),
+        )
+    except Exception as exc:
+        raise HTTPException(502, f"Email could not be sent: {exc}")
+
+    day = today()
+    resume_name = (state.get("resume_file") or {}).get("filename") or "Resume text"
+
+    def finish(s):
+        cur = s.get("leads", {}).get(key)
+        if cur:
+            cur.update(
+                contact_email=to_email,
+                status="Filed",
+                applied=cur.get("applied") or day,
+                confirmation=f"Emailed {to_email}",
+                email_sent_at=datetime.now(IST).isoformat(),
+                resume=resume_name,
+                automation_note="",
+            )
+
+    modify(uid, finish)
+    return {"status": "sent", "to_email": to_email, "resume": resume_name}
 
 
 def rows(state, filed):

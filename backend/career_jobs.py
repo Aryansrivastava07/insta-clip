@@ -6,7 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from enricher import crawl_url, search_and_crawl_web
-from job_crawler import _clean_html, _tokenize, location_matches, normalize_gh_url, role_matches, valid_https_url
+from job_crawler import _clean_html, _tokenize, extract_hiring_email, location_matches, normalize_gh_url, role_matches, valid_https_url
 
 
 def posting_url(base, href):
@@ -64,9 +64,11 @@ def page_jobs(page, link_title=""):
         except ValueError:
             deadline = ""
         description = _clean_html(names(item.get("description")), limit=10000)
+        contact_email = extract_hiring_email(names(item.get("applicationContact")), description)
         yield dict(posting=url, role=role[:200], company=names(item.get("hiringOrganization"))[:200],
                    location=location[:300], deadline=deadline, source=base,
-                   excerpt=description[:500], description=description, skills=names(item.get("skills"))[:500])
+                   excerpt=description[:500], description=description, skills=names(item.get("skills"))[:500],
+                   **({"contact_email": contact_email} if contact_email else {}))
     if postings:
         return
     body = page.get("snippet", "")
@@ -90,15 +92,20 @@ def page_jobs(page, link_title=""):
 def hosted_board(url):
     """Use the public listing feed when an ATS renders its board in JavaScript."""
     host, path = urlsplit(url).hostname, urlsplit(url).path.strip("/")
-    if not re.fullmatch(r"[\w.-]{1,100}", path):
+    slug = path.split("/")[0]
+    if not re.fullmatch(r"[\w.-]{1,100}", slug):
         return []
     if host == "jobs.ashbyhq.com":
-        feed = f"https://api.ashbyhq.com/posting-api/job-board/{path}"
+        feed = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
     elif host in ("jobs.lever.co", "jobs.eu.lever.co"):
         api = "api.eu.lever.co" if host == "jobs.eu.lever.co" else "api.lever.co"
-        feed = f"https://{api}/v0/postings/{path}?mode=json"
+        feed = f"https://{api}/v0/postings/{slug}?mode=json"
     elif host in ("boards.greenhouse.io", "job-boards.greenhouse.io"):
-        feed = f"https://boards-api.greenhouse.io/v1/boards/{path}/jobs?content=true"
+        feed = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
+    elif host == "apply.workable.com":
+        feed = f"https://apply.workable.com/api/v1/widget/accounts/{slug}"
+    elif host == "jobs.smartrecruiters.com":
+        feed = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=50"
     else:
         return []
     try:
@@ -107,23 +114,35 @@ def hosted_board(url):
         payload = response.json()
     except (ValueError, requests.RequestException):
         return []
-    rows = payload.get("jobs", []) if isinstance(payload, dict) else payload
+    rows = payload.get("jobs", payload.get("content", [])) if isinstance(payload, dict) else payload
     items = []
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or row.get("isListed") is False:
             continue
-        link = row.get("jobUrl") or row.get("hostedUrl") or row.get("absolute_url")
+        link = row.get("jobUrl") or row.get("hostedUrl") or row.get("absolute_url") or row.get("url")
+        if not link and host == "apply.workable.com" and row.get("shortcode"):
+            link = f"https://apply.workable.com/{slug}/j/{row['shortcode']}/"
+        elif not link and host == "jobs.smartrecruiters.com" and row.get("id"):
+            link = f"https://jobs.smartrecruiters.com/{slug}/{row['id']}"
         posting = posting_url(url, link) if link else ""
-        role = names(row.get("title") or row.get("text"))
+        role = names(row.get("title") or row.get("text") or row.get("name"))
         if role and posting:
-            location = names(row.get("location") or (row.get("categories") or {}).get("location"))
-            if row.get("isRemote") or row.get("workplaceType") == "remote":
+            loc_val = row.get("location") or (row.get("categories") or {}).get("location")
+            if isinstance(loc_val, dict):
+                loc_val = ", ".join(filter(None, [loc_val.get("city"), loc_val.get("country")]))
+            elif not loc_val and (row.get("city") or row.get("country")):
+                loc_val = ", ".join(filter(None, [row.get("city"), row.get("country")]))
+            location = names(loc_val)
+            if row.get("isRemote") or row.get("telecommuting") or row.get("workplaceType") == "remote":
                 location = "Remote " + location
             body = row.get("descriptionPlain") or row.get("descriptionHtml") or row.get("content") or ""
             description = _clean_html(body, limit=10000)
-            items.append(dict(posting=posting, role=role, company=row.get("company_name") or path,
+            company_name = row.get("company_name") or (row.get("company") or {}).get("name") if isinstance(row.get("company"), dict) else (row.get("company_name") or slug)
+            contact_email = extract_hiring_email(description)
+            items.append(dict(posting=posting, role=role, company=company_name or slug,
                               location=location.strip(), excerpt=description[:500], description=description,
-                              skills="", deadline="", source=url))
+                              skills="", deadline="", source=url,
+                              **({"contact_email": contact_email} if contact_email else {})))
     return items
 
 

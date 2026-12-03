@@ -6,6 +6,7 @@ let searchTimeout = null;
 let reelRequest = 0;
 let currentAuthMode = "login";
 let deferredInstallPrompt = null;
+let activeWorkspaceTab = "jobs";
 
 // --- INITIALIZATION ---
 document.addEventListener("DOMContentLoaded", () => {
@@ -24,6 +25,20 @@ document.addEventListener("DOMContentLoaded", () => {
     showAuthOverlay();
   }
 });
+
+function switchWorkspaceTab(tab) {
+  if (!["jobs", "library", "automation"].includes(tab)) tab = "jobs";
+  activeWorkspaceTab = tab;
+  for (const el of document.querySelectorAll(".workspace-view")) {
+    el.classList.toggle("hidden", el.id !== `view-${tab}`);
+  }
+  for (const btn of document.querySelectorAll(".nav-tab")) {
+    btn.classList.toggle("active", btn.dataset.tab === tab);
+  }
+  if (tab === "automation" && typeof collectorRefresh === "function") {
+    collectorRefresh();
+  }
+}
 
 function captureIncomingShareParams() {
   const params = new URLSearchParams(window.location.search);
@@ -158,6 +173,11 @@ async function verifySession() {
     currentUser = await res.json();
     hideAuthOverlay();
     updateUserStatusUI();
+    if (/^#applications(?:\/|$)/.test(location.hash)) {
+      switchWorkspaceTab("jobs");
+    } else {
+      switchWorkspaceTab(activeWorkspaceTab);
+    }
     loadApplications();
     loadTags();
     loadReels();
@@ -169,8 +189,8 @@ async function verifySession() {
 
 function logout() {
   localStorage.removeItem("instaclip_token");
-  resetCollector();
-  resetApplications();
+  if (typeof resetCollector === "function") resetCollector();
+  if (typeof resetApplications === "function") resetApplications();
   authToken = null;
   currentUser = null;
   showAuthOverlay();
@@ -182,12 +202,7 @@ function updateUserStatusUI() {
 
   const telegram = Boolean(currentUser.telegram_collector);
   badge.className = "status-pill status-connected";
-  badge.querySelector(".status-text").textContent = telegram ? "Telegram & Web Share" : "Share Ready (PWA)";
-  badge.onclick = () => {
-    const panel = document.getElementById("collector");
-    panel.open = !panel.open;
-    if (panel.open) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  };
+  badge.querySelector(".status-text").textContent = telegram ? "Telegram + PWA" : "PWA Ready";
 }
 
 function toggleFiltersDrawer() {
@@ -227,7 +242,7 @@ async function loadReels(query = document.getElementById("searchInput").value.tr
     if (reels.length === 0) {
       grid.innerHTML = "";
       const company = params.get("company");
-      let hint = company ? `No saved job reels match “${company}” with these filters.` : "Try clearing your filters or syncing your inbox.";
+      let hint = company ? `No saved job reels match “${company}” with these filters.` : "Try clearing your filters or sharing via Telegram/PWA.";
       if (params.has("posted_from") || params.has("posted_to")) hint += " Only reels with known post dates appear in a date range.";
       document.getElementById("emptyHint").textContent = hint;
       emptyState.classList.remove("hidden");
@@ -262,7 +277,7 @@ function validateDateRange() {
 
 async function refreshDates(button) {
   button.disabled = true;
-  button.textContent = "Fetching post dates…";
+  button.textContent = "Fetching dates…";
   try {
     const res = await fetch("/api/reels/refresh-dates", {method: "POST", headers: {Authorization: `Bearer ${authToken}`}});
     if (!res.ok) throw new Error("Could not fetch post dates. Please try again.");
@@ -351,17 +366,23 @@ function openReelPreview(code) {
   showVideoPreview(code);
 }
 
-function renderJob(job) {
+function renderJob(job, reelId) {
   if (!job) return "";
-  const details = [["Location", job.location], ["Work mode", job.work_mode],
-    ["Skills", job.skills], ["Experience", job.experience], ["Pay", job.salary],
-    ["Type", job.employment_type], ["Eligibility", job.eligibility], ["Deadline", job.deadline], ["How to apply", job.how_to_apply]]
-    .filter(([, value]) => value)
-    .map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join("");
-  return `<section class="job-details"><small>Job opportunity</small>
-    ${job.role ? `<h3>${escapeHtml(job.role)}</h3>` : ""}
-    ${job.company ? `<strong>${escapeHtml(job.company)}</strong>` : ""}
-    ${details ? `<dl>${details}</dl>` : ""}</section>`;
+  const meta = [job.location, job.work_mode, job.skills, job.deadline].filter(Boolean).join(" · ");
+  return `<section class="job-details">
+    <strong>${escapeHtml(job.role || "Job Opening")}${job.company ? " · " + escapeHtml(job.company) : ""}</strong>
+    ${meta ? `<div>${escapeHtml(meta)}</div>` : ""}
+    <div style="margin-top:6px;">
+      <button type="button" class="btn btn-secondary btn-sm" onclick="openJobForReel('${escapeHtml(reelId)}')">Open in Jobs →</button>
+    </div>
+  </section>`;
+}
+
+function openJobForReel(reelId) {
+  switchWorkspaceTab("jobs");
+  if (typeof selectLeadBySource === "function") {
+    selectLeadBySource(reelId);
+  }
 }
 
 async function retryTranscript(button) {
@@ -379,7 +400,7 @@ async function retryTranscript(button) {
     loadApplications();
     if (result.missing?.length) {
       const fields = result.missing.map(field => field === "transcript" ? "speech" : "on-screen text");
-      showToast(`Still missing ${fields.join(" and ")}. Choose Read original MP4 to retry with the video file.`);
+      showToast(`Still missing ${fields.join(" and ")}. Choose Upload MP4 to retry.`);
     } else {
       showToast("Reel analysis updated.");
     }
@@ -425,7 +446,7 @@ async function readReelFile(input) {
   }
   const button = input.previousElementSibling;
   button.disabled = true;
-  button.textContent = "Reading video…";
+  button.textContent = "Reading…";
   try {
     const res = await fetch("/api/reels/" + encodeURIComponent(input.dataset.code) + "/media-text", {
       method: "POST", headers: {Authorization: "Bearer " + authToken, "Content-Type": "video/mp4"}, body: file
@@ -439,7 +460,7 @@ async function readReelFile(input) {
   finally {
     input.value = "";
     button.disabled = false;
-    button.textContent = "Read original MP4";
+    button.textContent = "Upload MP4";
   }
 }
 
@@ -450,85 +471,55 @@ function renderReelCard(reel) {
   const transcript = (reel.transcript || "").startsWith("Transcript unavailable (AI processing error")
     ? "Transcript unavailable for this reel yet." : reel.transcript;
   const scorePercent = reel.score && reel.score > 0 ? Math.round(reel.score * 100) : null;
-  const tagsHtml = (reel.tags || [])
+  const tagsHtml = (reel.tags || []).slice(0, 5)
     .map(t => `<span class="card-tag" data-tag="${escapeHtml(t)}" onclick="selectTag(this.dataset.tag)">#${escapeHtml(t)}</span>`)
     .join("");
-  const linksHtml = (reel.links || []).slice(0, 4)
-    .map(u => `<a class="link-chip" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(formatLinkLabel(u))}</a>`)
+  const linksHtml = (reel.links || []).slice(0, 3)
+    .map(u => `<a class="link-chip" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(formatLinkLabel(u))}</a>`)
     .join("");
   const isIgReel = !String(reel.reel_id || "").startsWith("share-") && /^[A-Za-z0-9_-]+$/.test(reel.reel_id || "");
   const rawCreator = (reel.creator_username || "creator").trim();
   const handleValid = /^[A-Za-z0-9_.]+$/.test(rawCreator) && rawCreator !== "shared" && rawCreator !== "unknown";
   const creatorHref = handleValid ? `https://instagram.com/${encodeURIComponent(rawCreator)}` : (reel.reel_url || "#");
 
+  const combinedNotes = [
+    transcript ? `Transcript:\n${transcript}` : "",
+    (!legacyLinks && screenText.trim()) ? `On-screen text:\n${screenText.trim()}` : "",
+    webContext ? `Web context:\n${webContext}` : ""
+  ].filter(Boolean).join("\n\n");
+
   return `
     <div class="reel-card" id="card-${escapeHtml(reel.reel_id)}">
       <div class="reel-header">
         <a href="${escapeHtml(creatorHref)}" target="_blank" rel="noopener noreferrer" class="creator-badge">
-          <div class="creator-avatar">${isIgReel ? "📷" : "🔗"}</div>
           <span>${handleValid ? "@" + escapeHtml(rawCreator) : escapeHtml(rawCreator)}</span>
         </a>
-        ${scorePercent ? `<span class="match-score-badge">${scorePercent}% Match</span>` : ''}
+        <span class="post-date">${reel.posted_on ? escapeHtml(reel.posted_on) : ""}${scorePercent ? ` · ${scorePercent}%` : ""}</span>
       </div>
 
-      <small class="post-date">${reel.posted_on ? "Posted " + escapeHtml(reel.posted_on) : "Post date unavailable"}</small>
-      ${renderJob(reel.job)}
-      <div class="reel-summary-box">
-        <strong>💡 Summary & Context</strong>
-        ${escapeHtml(reel.summary || "No summary available")}
-      </div>
+      ${renderJob(reel.job, reel.reel_id)}
+      <div class="reel-summary-box">${escapeHtml(reel.summary || "No summary available")}</div>
 
       ${linksHtml ? `<div class="reel-links">${linksHtml}</div>` : ""}
-      ${isIgReel || webContext ? `<details><summary>Web sources and findings</summary><div class="details-content">${escapeHtml(webContext || "No web sources saved for this reel.")}</div></details>` : ""}
 
-      <!-- COLLAPSIBLE AUDIO TRANSCRIPT -->
-      <div class="details-collapsible">
-        <button class="details-toggle" onclick="toggleDetails('transcript-${escapeHtml(reel.reel_id)}')">
-          <span>📝</span>
-          <span>Spoken Dialogue / Transcript</span>
-          <span>▾</span>
-        </button>
-        <div id="transcript-${escapeHtml(reel.reel_id)}" class="details-content hidden">
-          ${escapeHtml(transcript || "No dialogue detected or transcribed.")}
-        </div>
-      </div>
+      ${combinedNotes ? `
+        <details class="subtle-details">
+          <summary>Transcript &amp; Notes</summary>
+          <div class="details-content">${escapeHtml(combinedNotes)}</div>
+        </details>
+      ` : ""}
 
-      <!-- COLLAPSIBLE ON-SCREEN TEXT & WEB CONTEXT -->
-      <div class="details-collapsible">
-        <button class="details-toggle" onclick="toggleDetails('visual-${escapeHtml(reel.reel_id)}')">
-          <span>🌐</span>
-          <span>On-Screen Text</span>
-          <span>▾</span>
-        </button>
-        <div id="visual-${escapeHtml(reel.reel_id)}" class="details-content hidden">
-          ${escapeHtml((!legacyLinks && screenText.trim()) || "No on-screen text recorded.")}
-        </div>
-      </div>
-
-      ${tagsHtml ? `<div class="reel-tags">${tagsHtml}</div>` : ''}
+      ${tagsHtml ? `<div class="reel-tags">${tagsHtml}</div>` : ""}
 
       <div class="reel-footer">
-        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="downloadReel(this)">Download MP4</button>` : ""}
-        ${isIgReel ? `<button type="button" class="btn btn-primary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">▶ Watch Reel</button>` : ""}
-        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)" title="Re-index video, links, and web context">↻ Re-index</button>` : ""}
-        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" onclick="this.nextElementSibling.click()" title="Upload the MP4 for playback and transcription">Read original MP4</button><input type="file" accept="video/mp4" class="hidden" data-code="${escapeHtml(reel.reel_id)}" onchange="readReelFile(this)">` : ""}
-        <a href="${escapeHtml(reel.reel_url)}" target="_blank" rel="noopener noreferrer" class="reel-link-btn">
-          <span>${isIgReel ? "Instagram" : "Open Link"}</span>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-        </a>
-        <button class="delete-btn" onclick="deleteReel('${escapeHtml(reel.reel_id)}')" title="Delete">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-        </button>
+        ${isIgReel ? `<button type="button" class="btn btn-secondary btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="openReelPreview(this.dataset.code)">Watch</button>` : ""}
+        ${isIgReel ? `<button type="button" class="btn btn-ghost btn-sm" data-code="${escapeHtml(reel.reel_id)}" onclick="retryTranscript(this)">Re-index</button>` : ""}
+        ${isIgReel ? `<button type="button" class="btn btn-ghost btn-sm" onclick="this.nextElementSibling.click()">Upload MP4</button><input type="file" accept="video/mp4" class="hidden" data-code="${escapeHtml(reel.reel_id)}" onchange="readReelFile(this)">` : ""}
+        <a href="${escapeHtml(reel.reel_url)}" target="_blank" rel="noopener noreferrer" class="reel-link-btn">Open ↗</a>
+        <button class="delete-btn" onclick="deleteReel('${escapeHtml(reel.reel_id)}')" title="Delete">✕</button>
       </div>
     </div>
   `;
-}
-
-function toggleDetails(elementId) {
-  const el = document.getElementById(elementId);
-  if (el) {
-    el.classList.toggle("hidden");
-  }
 }
 
 async function loadTags() {
@@ -564,20 +555,18 @@ function selectTag(tag) {
   const filterBadge = document.getElementById("activeFilterBadge");
   const filterName = document.getElementById("filterName");
 
-  filterName.textContent = `#${tag}`;
+  filterName.textContent = tag;
   filterBadge.classList.remove("hidden");
 
   loadTags();
-  const query = document.getElementById("searchInput").value.trim();
-  loadReels(query);
+  loadReels(document.getElementById("searchInput").value.trim());
 }
 
 function clearTagFilter() {
   activeTag = null;
   document.getElementById("activeFilterBadge").classList.add("hidden");
   loadTags();
-  const query = document.getElementById("searchInput").value.trim();
-  loadReels(query);
+  loadReels(document.getElementById("searchInput").value.trim());
 }
 
 // --- SEARCH HANDLING ---
@@ -644,7 +633,7 @@ async function submitManualReel() {
       closeModal("addModal");
       loadTags();
       loadReels();
-    }, 1200);
+    }, 900);
   } catch (err) {
     msgBox.textContent = err.message;
     msgBox.className = "settings-msg error";
@@ -657,7 +646,7 @@ async function submitManualReel() {
 }
 
 async function deleteReel(reelId) {
-  if (!confirm("Are you sure you want to remove this reel from your index?")) return;
+  if (!confirm("Remove this saved item from your library?")) return;
 
   try {
     const res = await fetch(`/api/reels/${reelId}`, {
@@ -668,7 +657,7 @@ async function deleteReel(reelId) {
 
     const card = document.getElementById(`card-${reelId}`);
     if (card) card.remove();
-    showToast("Reel removed");
+    showToast("Removed from library");
     loadReels();
     loadTags();
   } catch (err) {
@@ -677,16 +666,13 @@ async function deleteReel(reelId) {
 }
 
 // --- SETTINGS MODAL ---
-
 function openSettingsModal() {
-  const modal = document.getElementById("settingsModal");
-  modal.classList.remove("hidden");
+  document.getElementById("settingsModal").classList.remove("hidden");
   document.getElementById("settingsMsg").classList.add("hidden");
 }
 
 function openAddModal() {
-  const modal = document.getElementById("addModal");
-  modal.classList.remove("hidden");
+  document.getElementById("addModal").classList.remove("hidden");
   document.getElementById("addMsg").classList.add("hidden");
 }
 
@@ -703,7 +689,6 @@ function closeModalOnBackdrop(event, modalId) {
 async function saveSettings() {
   const geminiKey = document.getElementById("geminiKeyInput").value.trim();
   const msgBox = document.getElementById("settingsMsg");
-
   const payload = {};
   if (geminiKey) payload.gemini_api_key = geminiKey;
 
@@ -718,12 +703,12 @@ async function saveSettings() {
     });
     if (!res.ok) throw new Error("Failed to update settings");
 
-    msgBox.textContent = "Settings saved successfully!";
+    msgBox.textContent = "Settings saved!";
     msgBox.className = "settings-msg success";
     msgBox.classList.remove("hidden");
 
     await verifySession();
-    setTimeout(() => closeModal("settingsModal"), 1200);
+    setTimeout(() => closeModal("settingsModal"), 900);
   } catch (err) {
     msgBox.textContent = err.message;
     msgBox.className = "settings-msg error";
@@ -732,11 +717,21 @@ async function saveSettings() {
 }
 
 // --- HELPERS ---
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function showToast(message) {
   const toast = document.getElementById("toast");
   toast.textContent = message;
   toast.classList.remove("hidden");
-  setTimeout(() => toast.classList.add("hidden"), 3500);
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => toast.classList.add("hidden"), 3500);
 }
 
 function escapeHtml(str) {

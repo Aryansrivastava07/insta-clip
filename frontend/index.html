@@ -3,25 +3,25 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>InstaClip - AI Reel Knowledge Base</title>
+  <title>InstaClip — Automated Job & Reel Workspace</title>
   <link rel="manifest" href="/manifest.webmanifest">
-  <meta name="theme-color" content="#6366f1">
+  <meta name="theme-color" content="#09090b">
   <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/style.css?v=jobs-3">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css?v=min-1">
 </head>
 <body class="dark-theme">
-  <!-- AUTH MODAL / OVERLAY -->
+  <!-- AUTH OVERLAY -->
   <div id="authOverlay" class="auth-overlay">
     <div class="auth-card">
       <div class="auth-header">
         <div class="brand-logo">
-          <span class="logo-icon">🎬</span>
-          <span class="logo-text">InstaClip<span class="ai-badge">AI</span></span>
+          <span class="brand-dot"></span>
+          <span class="logo-text">InstaClip</span>
         </div>
-        <p class="auth-subtitle">Index & search your curated Instagram Reels with natural language</p>
+        <p class="auth-subtitle">Automated job discovery, referrals, outreach, and saved reels.</p>
       </div>
 
       <div class="auth-tabs">
@@ -34,14 +34,11 @@
           <label for="authUsername">Username</label>
           <input type="text" id="authUsername" placeholder="Enter your username" required autocomplete="username">
         </div>
-
         <div class="input-group">
           <label for="authPassword">Password</label>
           <input type="password" id="authPassword" placeholder="••••••••" required autocomplete="current-password">
         </div>
-
         <div id="authError" class="auth-error-msg hidden"></div>
-
         <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-block">
           <span class="btn-text">Sign In</span>
           <div class="spinner hidden"></div>
@@ -50,42 +47,101 @@
     </div>
   </div>
 
-  <!-- MAIN APP CONTAINER -->
+  <!-- MAIN APP SHELL -->
   <div id="appContainer" class="app-container hidden">
-    <!-- TOP NAVIGATION -->
     <header class="app-header">
       <div class="header-left">
-        <div class="brand-logo">
-          <span class="logo-icon">🎬</span>
+        <div class="brand-logo" onclick="switchWorkspaceTab('jobs')" style="cursor:pointer;">
+          <span class="brand-dot"></span>
           <span class="logo-text">InstaClip</span>
         </div>
-        <div id="igStatusBadge" class="status-pill status-connected" onclick="document.getElementById('collector').open = true">
-          <span class="status-dot"></span>
-          <span class="status-text">Telegram &amp; Web Share</span>
-        </div>
+        <nav class="nav-tabs" role="tablist" aria-label="Workspace sections">
+          <button type="button" class="nav-tab active" data-tab="jobs" onclick="switchWorkspaceTab('jobs')">
+            Jobs <span id="dueCount" class="nav-badge">0</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="library" onclick="switchWorkspaceTab('library')">
+            Library
+          </button>
+          <button type="button" class="nav-tab" data-tab="automation" onclick="switchWorkspaceTab('automation')">
+            Resume &amp; Auto
+          </button>
+        </nav>
       </div>
 
       <div class="header-right">
-        <button class="btn btn-secondary btn-sm" onclick="openAddModal()">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-          <span>Add Reel</span>
+        <span id="igStatusBadge" class="status-pill status-connected" onclick="switchWorkspaceTab('automation')" title="Capture & sync status">
+          <span class="status-dot"></span>
+          <span class="status-text">Ready</span>
+        </span>
+        <button class="btn btn-primary btn-sm" onclick="openAddModal()">+ Add</button>
+        <button class="btn btn-icon" onclick="openSettingsModal()" title="API Key Settings" aria-label="Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
-        <button class="btn btn-icon" onclick="openSettingsModal()" title="Settings">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        </button>
-        <button class="btn btn-icon" onclick="logout()" title="Logout">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+        <button class="btn btn-icon" onclick="logout()" title="Logout" aria-label="Logout">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
         </button>
       </div>
     </header>
 
-    <!-- MAIN WORKSPACE -->
     <main class="main-content">
-      <section class="search-section">
+      <!-- ==================== TAB 1: JOBS WORKSPACE ==================== -->
+      <section id="view-jobs" class="workspace-view">
+        <div class="command-bar">
+          <div class="command-metrics" id="jobMetrics">
+            <span class="metric-chip"><strong id="metricOpen">0</strong> Open</span>
+            <span class="metric-chip"><strong id="metricFiled">0</strong> Applied</span>
+            <span class="metric-chip" id="metricResumeWrap"><strong id="metricResume">No Resume</strong></span>
+          </div>
+          <div class="command-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Export Pipeline</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="filedCsv">Export Applied</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="publishSheet">Sync Sheet</button>
+            <button type="button" class="btn btn-primary btn-sm" id="discoverJobs">Find Matching Jobs</button>
+          </div>
+        </div>
+
+        <p role="status" id="discoveryStatus" class="status-banner hidden"></p>
+
+        <div class="jobs-controls">
+          <div class="search-box compact">
+            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input id="leadQuery" placeholder="Filter jobs by company, role, skill, or location…">
+          </div>
+          <div class="status-segmented" role="group" aria-label="Filter by status">
+            <button type="button" class="seg-btn active" data-status="" onclick="setLeadStatusFilter('', this)">All</button>
+            <button type="button" class="seg-btn" data-status="Open" onclick="setLeadStatusFilter('Open', this)">Open</button>
+            <button type="button" class="seg-btn" data-status="Filed" onclick="setLeadStatusFilter('Filed', this)">Applied</button>
+            <button type="button" class="seg-btn" data-status="Check confirmation" onclick="setLeadStatusFilter('Check confirmation', this)">Check</button>
+            <button type="button" class="seg-btn" data-status="Skipped" onclick="setLeadStatusFilter('Skipped', this)">Skipped</button>
+          </div>
+          <select id="leadStatus" class="hidden" aria-hidden="true">
+            <option value="">All statuses</option>
+            <option>Open</option>
+            <option>Filed</option>
+            <option>Check confirmation</option>
+            <option>Skipped</option>
+          </select>
+        </div>
+
+        <!-- MASTER-DETAIL JOB WORKBENCH -->
+        <div class="jobs-split">
+          <div id="applicationList" class="jobs-list" role="listbox" aria-label="Job leads"></div>
+          <aside id="jobDetailPane" class="job-detail-pane">
+            <div class="detail-empty">
+              <div class="empty-icon">💼</div>
+              <h3>Select a job to work on</h3>
+              <p>Click any role on the left to view details, fetch LinkedIn HRs &amp; seniors with 1-click referral drafts, or email your resume directly.</p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: SAVED REELS LIBRARY ==================== -->
+      <section id="view-library" class="workspace-view hidden">
         <div class="search-toolbar">
           <div class="search-box">
-            <svg class="search-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-            <input type="text" id="searchInput" aria-label="Search reels" placeholder="Try: show me remote Python jobs…" oninput="debounceSearch()">
+            <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input type="text" id="searchInput" aria-label="Search reels" placeholder="Search saved reels in plain English (e.g. 'remote Python jobs')…" oninput="debounceSearch()">
             <button id="clearSearchBtn" class="clear-btn hidden" onclick="clearSearch()">✕</button>
           </div>
           <label class="jobs-only-pill"><input id="jobsOnly" type="checkbox" onchange="clearTimeout(searchTimeout); loadReels()"> <span>Jobs only</span></label>
@@ -103,109 +159,188 @@
           <label>Posted from<input type="date" name="posted_from"></label>
           <label>Posted through<input type="date" name="posted_to"></label>
           <div class="filter-actions">
-            <button type="submit" class="btn btn-primary btn-sm">Apply filters</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="resetFilters()">Clear filters</button>
+            <button type="submit" class="btn btn-primary btn-sm">Apply</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="resetFilters()">Clear</button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="refreshDates(this)">Fetch missing post dates</button>
           </div>
         </form>
 
-        <div class="workspace-bars">
-          <details id="collector" class="applications-panel">
-            <summary>Telegram &amp; Share Bot</summary>
-            <div class="application-body">
-              <div class="filter-actions">
-                <span id="collectorLoader" class="spinner hidden" aria-hidden="true"></span>
-                <p id="collectorState" role="status"></p>
-              </div>
-              <p id="collectorCode" aria-live="polite"></p>
-              <div class="filter-actions">
-                <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
-                <a id="collectorOpenTg" class="btn btn-primary btn-sm hidden" target="_blank" rel="noopener noreferrer">Open in Telegram</a>
-                <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm account</button>
-                <button id="collectorUnlink" class="btn btn-secondary btn-sm hidden">Unlink</button>
-                <button id="collectorRefresh" class="btn btn-secondary btn-sm">Refresh collection</button>
-                <button id="installPwaBtn" type="button" class="btn btn-secondary btn-sm" onclick="installPwa()">Install App (Share Sheet)</button>
-              </div>
-              <p id="pwaShareHint" class="help-text">Tip: Install InstaClip as an app on your phone so you can tap <strong>Share → InstaClip</strong> directly from Instagram Reels, or share to your linked Telegram bot.</p>
-              <div id="collectorShares"></div>
-            </div>
-          </details>
-          <details id="applications" class="applications-panel">
-            <summary>Job applications <span id="dueCount"></span></summary>
-            <div class="application-body">
-              <div class="filter-actions">
-                <button type="button" class="btn btn-primary btn-sm" id="applicantOpen">Application profile &amp; automation</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="discoverJobs">Find matching jobs</button>
-              </div>
-              <p role="status" id="discoveryStatus"></p>
-              <form id="reminderForm" class="job-filters">
-                <label class="jobs-only"><input type="checkbox" name="enabled"> Enable nightly job automation and morning reminders</label>
-                <label>Email for the 9 AM digest<input name="email" type="email" placeholder="Email address (optional)"></label>
-                <button class="btn btn-primary btn-sm">Save reminders</button>
-              </form>
-              <p id="scheduleHelp"></p>
-              <button type="button" class="btn btn-secondary btn-sm" id="browserPrompt">Enable browser reminders</button>
-              <section class="reminder-status" aria-labelledby="reminderStatusTitle">
-                <h3 id="reminderStatusTitle">Reminder status</h3>
-                <dl>
-                  <dt>Last successful inbox sync</dt><dd id="lastSync">Loading…</dd>
-                  <dt>Last email sent</dt><dd id="lastEmail">Loading…</dd>
-                </dl>
-                <p id="deliveryState" role="status"></p>
-                <button type="button" class="btn btn-secondary btn-sm" id="testEmail" disabled>Send test email</button>
-                <p id="testEmailStatus" role="status"></p>
-              </section>
-              <details><summary>Morning digest</summary><pre id="dailyDigest"></pre></details>
-              <div class="filter-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="pipelineCsv">Download pipeline</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="filedCsv">Download filed applications</button>
-                <button type="button" class="btn btn-secondary btn-sm hidden" id="publishSheet">Update Google Sheet</button>
-              </div>
-              <div class="job-filters">
-                <label>Search applications<input id="leadQuery" placeholder="Company, role, location or skill"></label>
-                <label>Status<select id="leadStatus"><option value="">All statuses</option><option>Open</option><option>Filed</option><option>Check confirmation</option><option>Skipped</option></select></label>
-              </div>
-              <div id="applicationList"></div>
-              <details><summary>Set up Greenhouse autofill</summary>
-                <p>Download and unzip the extension. In Chrome or Edge extensions, enable Developer mode and choose Load unpacked. Select the unzipped folder. Download a draft from a job above, open the matching Greenhouse posting, and click the extension to fill it.</p>
-                <button type="button" class="btn btn-secondary btn-sm" id="extensionDownload">Download autofill extension</button>
-              </details>
-            </div>
-          </details>
+        <div class="tags-scroller" id="tagsContainer"></div>
+
+        <div class="results-header">
+          <div class="results-count" aria-live="polite"><span id="reelsCount">0</span> saved items</div>
+          <div id="activeFilterBadge" class="filter-pill hidden">
+            <span>#<strong id="filterName"></strong></span>
+            <button onclick="clearTagFilter()">✕</button>
+          </div>
         </div>
 
-        <!-- CATEGORY TAG PILLS -->
-        <div class="tags-scroller" id="tagsContainer">
-          <!-- Loaded dynamically -->
+        <div id="reelsGrid" class="reels-grid"></div>
+
+        <div id="emptyState" class="empty-state hidden">
+          <div class="empty-icon">🔍</div>
+          <h3>No saved reels found</h3>
+          <p id="emptyHint">Share a reel via Telegram / PWA or add a link to build your library.</p>
+          <button class="btn btn-primary btn-sm" onclick="openAddModal()">+ Add Reel or Job</button>
         </div>
       </section>
 
-      <!-- RESULTS COUNT & ACTIVE FILTER BAR -->
-      <section class="results-header">
-        <div class="results-count" aria-live="polite">
-          <span id="reelsCount">0</span> reels shown
-        </div>
-        <div id="activeFilterBadge" class="filter-pill hidden">
-          <span>Filter: <strong id="filterName"></strong></span>
-          <button onclick="clearTagFilter()">✕</button>
+      <!-- ==================== TAB 3: RESUME & AUTOMATION ==================== -->
+      <section id="view-automation" class="workspace-view hidden">
+        <div class="auto-grid">
+          <!-- CARD 1: RESUME VAULT & PARSER -->
+          <div class="surface-card">
+            <div class="card-head">
+              <div>
+                <h2>Resume Vault &amp; Parser</h2>
+                <p class="card-sub">Upload your PDF, DOCX, or TXT resume. We parse your skills &amp; contact info and attach it automatically when emailing jobs.</p>
+              </div>
+              <span id="resumeFileBadge" class="status-pill status-disconnected">No file</span>
+            </div>
+
+            <div class="resume-upload-box" onclick="document.getElementById('resumeFileInput').click()">
+              <input type="file" id="resumeFileInput" accept=".pdf,.docx,.txt,.md" class="hidden" onchange="handleResumeFileUpload(this)">
+              <div class="upload-title">Drop or choose Resume (.pdf, .docx, .txt)</div>
+              <div class="upload-sub">Max 4 MB · Stored securely in your cloud workspace</div>
+            </div>
+
+            <div class="filter-actions" style="margin-top: 10px;">
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="resumeDownloadBtn" onclick="downloadStoredResume()">Download Stored Resume</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="resumeDeleteBtn" onclick="deleteStoredResume()">Remove File</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="togglePasteResume()">Paste Text Instead</button>
+            </div>
+
+            <div id="pasteResumeWrap" class="hidden" style="margin-top: 12px;">
+              <textarea id="pasteResumeText" rows="5" class="clean-textarea" placeholder="Paste your resume text here to parse skills, roles, and contact details…"></textarea>
+              <button type="button" class="btn btn-primary btn-sm" style="margin-top: 8px;" onclick="parsePastedResume()">Parse &amp; Save Text</button>
+            </div>
+
+            <div id="parsedResumeSummary" class="parsed-summary hidden"></div>
+          </div>
+
+          <!-- CARD 2: PROFILE & JOB HUNT RULES -->
+          <div class="surface-card">
+            <div class="card-head">
+              <div>
+                <h2>Candidate Profile &amp; Discovery</h2>
+                <p class="card-sub">Used to rank jobs, draft referrals, autofill Greenhouse forms, and send application emails.</p>
+              </div>
+            </div>
+
+            <form id="applicantForm" class="clean-form">
+              <div id="profileFields" class="two-col-fields"></div>
+
+              <div class="divider"></div>
+              <h3 class="section-mini-title">Job Discovery Targets</h3>
+
+              <div class="two-col-fields">
+                <label>Target roles<input name="role" placeholder="e.g. Python Developer, AI Engineer"></label>
+                <label>Core skills<input name="skills" placeholder="e.g. Python, FastAPI, React, SQL"></label>
+                <label>Preferred locations<input name="location" maxlength="100" placeholder="e.g. Bengaluru, Remote"></label>
+                <label>Greenhouse boards<input name="boards" placeholder="e.g. cloudflare, stripe"></label>
+              </div>
+              <label>Career site URLs (optional, one per line)<textarea name="career_sites" rows="2" placeholder="https://example.com/careers"></textarea></label>
+
+              <label class="check-row"><input type="checkbox" name="forums_enabled" checked> <span>Crawl daily job forums (Remotive, Himalayas, RemoteOK, HN, WWR, Arbeitnow, Jobicy)</span></label>
+              <label class="check-row"><input type="checkbox" name="auto_submit"> <span>Auto-submit matching Greenhouse forms with saved answers</span></label>
+
+              <div class="divider"></div>
+              <h3 class="section-mini-title">Auto-Email Applications (Future Prospects)</h3>
+              <label class="check-row"><input type="checkbox" name="auto_email_apply"> <span>Automatically email my stored resume &amp; tailored pitch when a matching job has a hiring email</span></label>
+
+              <div class="smtp-box">
+                <div class="smtp-head">
+                  <span>Sender SMTP (for applying as yourself)</span>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="applyGmailPreset()">Use Gmail Preset</button>
+                </div>
+                <div class="two-col-fields">
+                  <label>SMTP Host<input name="smtp_host" placeholder="smtp.gmail.com"></label>
+                  <label>Port<input name="smtp_port" type="number" value="587" placeholder="587"></label>
+                  <label>Sender Email / User<input name="smtp_user" placeholder="you@gmail.com"></label>
+                  <label>App Password<input name="smtp_password" type="password" placeholder="Leave blank to keep saved"></label>
+                </div>
+              </div>
+
+              <p role="status" id="profileMessage" class="status-text-msg"></p>
+              <div class="filter-actions">
+                <button type="submit" id="profileSave" class="btn btn-primary btn-sm">Save Profile &amp; Rules</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- CARD 3: SCHEDULED REMINDERS & DIGEST -->
+          <div class="surface-card">
+            <div class="card-head">
+              <div>
+                <h2>Daily Schedule &amp; Morning Digest</h2>
+                <p class="card-sub">Nightly crawl + auto-apply at 11 PM IST; morning summary at 9 AM IST.</p>
+              </div>
+            </div>
+
+            <form id="reminderForm" class="clean-form">
+              <label class="check-row"><input type="checkbox" name="enabled"> <span>Enable nightly automation &amp; 9 AM daily email digest</span></label>
+              <label>Digest email<input name="email" type="email" placeholder="your-email@example.com"></label>
+              <div class="filter-actions">
+                <button class="btn btn-primary btn-sm">Save Schedule</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="testEmail" disabled>Send Test Email</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="browserPrompt">Browser Alerts</button>
+              </div>
+            </form>
+            <p id="scheduleHelp" class="help-text"></p>
+            <p id="testEmailStatus" role="status" class="help-text"></p>
+
+            <div class="mini-dl">
+              <div><span>Last sync:</span> <strong id="lastSync">—</strong></div>
+              <div><span>Last email:</span> <strong id="lastEmail">—</strong></div>
+            </div>
+            <p id="deliveryState" role="status" class="help-text"></p>
+
+            <details class="subtle-details" style="margin-top: 10px;">
+              <summary>Latest Morning Digest</summary>
+              <pre id="dailyDigest"></pre>
+            </details>
+
+            <details class="subtle-details" style="margin-top: 8px;">
+              <summary>Greenhouse Autofill Extension</summary>
+              <p class="help-text">Download, unzip, and load unpacked in Chrome/Edge Developer Mode to autofill Greenhouse tabs.</p>
+              <button type="button" class="btn btn-secondary btn-sm" id="extensionDownload" style="margin-top: 6px;">Download Extension (.zip)</button>
+            </details>
+          </div>
+
+          <!-- CARD 4: CAPTURE CHANNELS (TELEGRAM & PWA) -->
+          <div class="surface-card">
+            <div class="card-head">
+              <div>
+                <h2>Capture Channels (Telegram &amp; Phone Share)</h2>
+                <p class="card-sub">Send reels or job posts straight from Instagram Share Sheet or Telegram.</p>
+              </div>
+            </div>
+            <details id="collector" open class="subtle-details">
+              <summary>Telegram Bot &amp; Share Sheet</summary>
+              <div class="application-body">
+                <div class="filter-actions">
+                  <span id="collectorLoader" class="spinner hidden" aria-hidden="true"></span>
+                  <p id="collectorState" role="status"></p>
+                </div>
+                <p id="collectorCode" aria-live="polite"></p>
+                <div class="filter-actions">
+                  <button id="collectorLink" class="btn btn-primary btn-sm">Get linking code</button>
+                  <a id="collectorOpenTg" class="btn btn-primary btn-sm hidden" target="_blank" rel="noopener noreferrer">Open in Telegram</a>
+                  <button id="collectorConfirm" class="btn btn-primary btn-sm hidden">Confirm account</button>
+                  <button id="collectorUnlink" class="btn btn-secondary btn-sm hidden">Unlink</button>
+                  <button id="collectorRefresh" class="btn btn-secondary btn-sm">Refresh</button>
+                  <button id="installPwaBtn" type="button" class="btn btn-secondary btn-sm" onclick="installPwa()">Install App</button>
+                </div>
+                <div id="collectorShares" class="shares-list"></div>
+              </div>
+            </details>
+          </div>
         </div>
       </section>
-
-      <!-- REELS GRID -->
-      <div id="reelsGrid" class="reels-grid">
-        <!-- Rendered by app.js -->
-      </div>
-
-      <!-- EMPTY STATE -->
-      <div id="emptyState" class="empty-state hidden">
-        <div class="empty-icon">🔍</div>
-        <h3>No reels found</h3>
-        <p id="emptyHint">Try clearing your filters, sharing via Telegram/PWA, or adding a reel or job link.</p>
-        <button class="btn btn-primary" onclick="openAddModal()">Add Reel</button>
-      </div>
     </main>
   </div>
 
+  <!-- REEL PREVIEW DIALOG -->
   <dialog id="reelPreview" aria-labelledby="previewTitle" onclose="stopReelPreview()" onclick="if(event.target === this) this.close()">
     <div class="modal-header">
       <h3 id="previewTitle">Reel player</h3>
@@ -226,50 +361,49 @@
   <div id="settingsModal" class="modal-overlay hidden" onclick="closeModalOnBackdrop(event, 'settingsModal')">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Account Settings</h3>
+        <h3>AI &amp; Account Settings</h3>
         <button class="modal-close-btn" onclick="closeModal('settingsModal')">✕</button>
       </div>
       <div class="modal-body">
         <div class="settings-guide">
-          <h4>Gemini API Key (Multimodal AI)</h4>
-          <p>Enables full video audio transcription, on-screen text reading, and smart summaries. Get a free API key at <a href="https://aistudio.google.com/app/apikey" target="_blank">Google AI Studio</a>.</p>
+          <h4>Google Gemini API Key</h4>
+          <p>Powers multimodal reel analysis, smart resume parsing, tailored referral messages, and application email drafts. Get a free key at <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.</p>
           <div class="input-group">
-            <label for="geminiKeyInput">Google Gemini API Key</label>
+            <label for="geminiKeyInput">Gemini API Key</label>
             <input type="password" id="geminiKeyInput" placeholder="AIzaSy...">
           </div>
         </div>
-
         <div id="settingsMsg" class="settings-msg hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('settingsModal')">Cancel</button>
-        <button class="btn btn-primary" onclick="saveSettings()">Save Settings</button>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('settingsModal')">Cancel</button>
+        <button class="btn btn-primary btn-sm" onclick="saveSettings()">Save</button>
       </div>
     </div>
   </div>
 
-  <!-- MANUAL ADD REEL / JOB MODAL -->
+  <!-- ADD REEL / JOB MODAL -->
   <div id="addModal" class="modal-overlay hidden" onclick="closeModalOnBackdrop(event, 'addModal')">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Add Reel or Job Link</h3>
+        <h3>Add Reel or Job Posting</h3>
         <button class="modal-close-btn" onclick="closeModal('addModal')">✕</button>
       </div>
       <div class="modal-body">
-        <p>Paste an Instagram Reel link, a Greenhouse/career job URL, or job post notes to index it and queue any job leads:</p>
+        <p class="help-text" style="margin-bottom: 12px;">Paste an Instagram Reel link, a company/ATS job URL, or job post text to index it and queue the lead:</p>
         <div class="input-group">
-          <label for="manualReelUrl">Reel or Job URL</label>
-          <input type="text" id="manualReelUrl" placeholder="https://www.instagram.com/reel/... or job posting URL">
+          <label for="manualReelUrl">URL</label>
+          <input type="text" id="manualReelUrl" placeholder="https://www.instagram.com/reel/... or job URL">
         </div>
         <div class="input-group">
-          <label for="manualJobNotes">Caption or Job Notes (optional)</label>
-          <textarea id="manualJobNotes" rows="3" placeholder="Optional caption, role, company, or apply instructions"></textarea>
+          <label for="manualJobNotes">Notes / Caption (optional)</label>
+          <textarea id="manualJobNotes" rows="3" placeholder="Optional caption, role, company, or recruiter email"></textarea>
         </div>
         <div id="addMsg" class="settings-msg hidden"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('addModal')">Cancel</button>
-        <button id="addReelBtn" class="btn btn-primary" onclick="submitManualReel()">
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('addModal')">Cancel</button>
+        <button id="addReelBtn" class="btn btn-primary btn-sm" onclick="submitManualReel()">
           <span class="btn-text">Index Content</span>
           <div class="spinner hidden"></div>
         </button>
@@ -277,30 +411,10 @@
     </div>
   </div>
 
-  <!-- TOAST NOTIFICATION CONTAINER -->
   <div id="toast" class="toast hidden"></div>
 
-  <dialog id="applicantDialog" aria-labelledby="applicantTitle">
-    <form id="applicantForm">
-      <h2 id="applicantTitle">Application profile</h2>
-      <div id="profileFields"></div>
-      <h3>Job discovery</h3>
-      <label>Career sites (optional)<textarea name="career_sites" placeholder="https://example.com/careers"></textarea></label>
-      <small>Enter up to ten public career-page URLs, one per line. Discovery also searches the web for your target role or skills.</small>
-      <label>Greenhouse employer boards<input name="boards" placeholder="e.g. cloudflare, stripe"></label>
-      <small>Use the employer name from its Greenhouse board URL. Enter up to five, separated by commas.</small>
-      <label>Words in the job title<input name="role" placeholder="e.g. Python, AI Developer, Software Engineer"></label>
-      <label>Core skills (optional)<input name="skills" placeholder="e.g. Python, FastAPI, React, ML"></label>
-      <label>Preferred locations<input name="location" maxlength="100" placeholder="e.g. Bengaluru, Remote"></label>
-      <label><input type="checkbox" name="forums_enabled" checked> Crawl daily updated job forums &amp; employer links automatically</label>
-      <label><input type="checkbox" name="auto_submit"> Submit matching hosted Greenhouse applications using my saved answers</label>
-      <p>Enable nightly job automation in Job applications to run at 11 PM India time. The scheduler attempts up to five matching forms per run. Jobs that need more information appear in your queue.</p>
-      <p role="status" id="profileMessage"></p>
-      <div class="filter-actions"><button type="submit" id="profileSave" class="btn btn-primary">Save profile</button><button type="button" class="btn btn-secondary" id="profileClose">Cancel</button></div>
-    </form>
-  </dialog>
-  <script src="/static/app.js?v=media-text-1"></script>
-  <script src="/static/applications.js?v=jobs-5"></script>
-  <script src="/static/collector.js?v=pwa-tg-2"></script>
+  <script src="/static/app.js?v=min-1"></script>
+  <script src="/static/applications.js?v=min-1"></script>
+  <script src="/static/collector.js?v=min-1"></script>
 </body>
 </html>
