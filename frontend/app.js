@@ -35,6 +35,7 @@ function switchWorkspaceTab(tab) {
   for (const btn of document.querySelectorAll(".nav-tab")) {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   }
+  if (tab === "library" && authToken) { loadReels(); loadTags(); }
   if (tab === "automation" && typeof collectorRefresh === "function") {
     collectorRefresh();
   }
@@ -242,7 +243,7 @@ async function loadReels(query = document.getElementById("searchInput").value.tr
     if (reels.length === 0) {
       grid.innerHTML = "";
       const company = params.get("company");
-      let hint = company ? `No saved job reels match “${company}” with these filters.` : "Try clearing your filters or sharing via Telegram/PWA.";
+      let hint = company ? `No library jobs match “${company}” with these filters.` : "Try Find matching jobs, clear your filters, or share a link.";
       if (params.has("posted_from") || params.has("posted_to")) hint += " Only reels with known post dates appear in a date range.";
       document.getElementById("emptyHint").textContent = hint;
       emptyState.classList.remove("hidden");
@@ -373,7 +374,7 @@ function renderJob(job, reelId) {
     <strong>${escapeHtml(job.role || "Job Opening")}${job.company ? " · " + escapeHtml(job.company) : ""}</strong>
     ${meta ? `<div>${escapeHtml(meta)}</div>` : ""}
     <div style="margin-top:6px;">
-      <button type="button" class="btn btn-secondary btn-sm" onclick="openJobForReel('${escapeHtml(reelId)}')">Open in Jobs →</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-id="${escapeHtml(reelId)}" onclick="openJobForReel(this.dataset.id)">Open in Jobs →</button>
     </div>
   </section>`;
 }
@@ -465,6 +466,15 @@ async function readReelFile(input) {
 }
 
 function renderReelCard(reel) {
+  if (reel.kind === "crawler_job") {
+    return `<article class="reel-card">
+      <div class="reel-header"><a class="creator-badge" href="${safeHref(reel.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(reel.source)}</a>
+        <span class="post-date">${escapeHtml(reel.posted_on || "")}</span></div>
+      ${renderJob(reel.job, reel.reel_id)}
+      ${reel.summary ? `<p class="reel-summary-box">${escapeHtml(reel.summary)}</p>` : ""}
+      <div class="reel-footer"><a class="reel-link-btn" href="${safeHref(reel.reel_url)}" target="_blank" rel="noopener noreferrer">Open job posting</a></div>
+    </article>`;
+  }
   const [screenText, ...webSections] = (reel.on_screen_text || "").split(/(?:^|\n)Related web context:\s*/i);
   const legacyLinks = /^Links:/i.test(screenText);
   const webContext = (legacyLinks ? [screenText, ...webSections] : webSections).join("\n").trim();

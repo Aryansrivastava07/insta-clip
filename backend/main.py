@@ -51,9 +51,9 @@ from processor import (
     _enrich_with_web,
     _format_crawled_context,
 )
-from search import search_reels
+from search import search_reels, library_jobs
 from jobs import clean_job, job_for_reel
-from applications import GH, router as applications_router, start_worker, discover
+from applications import GH, router as applications_router, start_worker, discover, match_cached_openings
 
 # Initialize database schema / connect to Prisma
 init_db()
@@ -701,6 +701,7 @@ def list_reels(
 ):
     if posted_from and posted_to and posted_from > posted_to:
         raise HTTPException(status_code=422, detail="Start date must be on or before end date.")
+    match_cached_openings(user["id"])
     results = search_reels(
         user_id=user["id"],
         query=q,
@@ -726,6 +727,8 @@ def delete_reel(reel_id: str, user: dict = Depends(get_current_user)):
 def get_user_tags(user: dict = Depends(get_current_user)):
     raw_tags = db_get_user_tags(user["id"])
     tag_counts = {}
+    for job in library_jobs(user["id"]):
+        raw_tags.extend(job["tags"])
     for t in raw_tags:
         clean = t.lower().strip()
         if clean:

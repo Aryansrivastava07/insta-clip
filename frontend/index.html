@@ -145,10 +145,11 @@
         <div class="search-toolbar">
           <div class="search-box">
             <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-            <input type="text" id="searchInput" aria-label="Search reels" placeholder="Search saved reels in plain English (e.g. 'remote Python jobs')…" oninput="debounceSearch()">
+            <input type="text" id="searchInput" aria-label="Search jobs and saved reels" placeholder="Search jobs and saved reels (e.g. 'remote Python jobs')…" oninput="debounceSearch()">
             <button id="clearSearchBtn" class="clear-btn hidden" onclick="clearSearch()">✕</button>
           </div>
           <label class="jobs-only-pill"><input id="jobsOnly" type="checkbox" onchange="clearTimeout(searchTimeout); loadReels()"> <span>Jobs only</span></label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="switchWorkspaceTab('jobs'); document.getElementById('discoverJobs').click()">Find matching jobs</button>
           <button type="button" id="toggleFiltersBtn" class="btn btn-secondary btn-sm" onclick="toggleFiltersDrawer()">Filters ▾</button>
         </div>
 
@@ -183,7 +184,7 @@
 
         <div id="emptyState" class="empty-state hidden">
           <div class="empty-icon">🔍</div>
-          <h3>No saved reels found</h3>
+          <h3>No matching library items</h3>
           <p id="emptyHint">Share a reel via Telegram / PWA or add a link to build your library.</p>
           <button class="btn btn-primary btn-sm" onclick="openAddModal()">+ Add Reel or Job</button>
         </div>

@@ -1115,7 +1115,7 @@ function displayDiscovery(run) {
         const latest = await (await jobApi("/discovery")).json();
         if (token !== authToken) return;
         displayDiscovery(latest);
-        if (latest.status === "done") await loadApplications();
+        if (latest.status === "done") { await loadApplications(); await loadReels(); await loadTags(); }
       } catch (err) {
         if (token === authToken) {
           status.textContent = err.message;
@@ -1125,7 +1125,7 @@ function displayDiscovery(run) {
       }
     }, 3000);
   } else if (run.status === "done") {
-    status.textContent = `${run.added} new matches found · Indexed ${run.career_indexed} openings across ${run.forums_checked} job forums` +
+    status.textContent = `${run.added} new matches found · Checked ${run.career_pages || 0} career pages or boards and ${run.forums_checked || 0} forums` +
       (run.unavailable?.length ? ` · Unavailable: ${run.unavailable.join(", ")}` : "");
     status.classList.remove("hidden");
   } else if (run.message) {
@@ -1139,12 +1139,6 @@ function displayDiscovery(run) {
 
 document.getElementById("discoverJobs").onclick = async event => {
   const button = event.currentTarget;
-  const prefs = queueState?.automation || {};
-  const hasMissingReel = (queueState?.leads || []).some(l => l.status === "Open" && !l.posting);
-  if (!prefs.boards?.length && !prefs.career_sites?.length && !prefs.role && !prefs.skills && !queueState?.profile?.Resume && !hasMissingReel) {
-    switchWorkspaceTab("automation");
-    return showToast("Upload your resume or enter a target role/skills first.");
-  }
   button.disabled = true;
   try {
     displayDiscovery(await (await jobApi("/discovery", {method: "POST"})).json());

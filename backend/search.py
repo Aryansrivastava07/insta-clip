@@ -1,12 +1,15 @@
 import json
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 from database import db_get_user_reels, USE_PRISMA, get_sqlite_conn
 from enricher import extract_urls
 from processor import generate_embedding, fallback_embedding
 from jobs import job_for_reel
+from application_store import read
+from job_review import expired
+from job_crawler import valid_https_url
 
 
 def _attach_links(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -37,6 +40,43 @@ def compute_keyword_match_score(text: str, query_terms: List[str]) -> float:
     matches = sum(1 for term in query_terms if term in text_lower)
     return min(1.0, matches / len(query_terms))
 
+def library_jobs(user_id, tag=None):
+    """Search the account's durable crawler records without copying them into the reel vault."""
+    result = []
+    for lead in read(user_id)[1].get("leads", {}).values():
+        records = lead.get("source_records") or []
+        if not (lead.get("forum") or lead.get("discovered_by") == "career site" or
+                any(r.get("kind") in {"directory", "employer_board"} for r in records) or lead.get("board_job")):
+            continue
+        if lead.get("public_board") and (not lead.get("match_rank") or
+                lead.get("catalog_checked_on", "") < (date.today() - timedelta(days=2)).isoformat()):
+            continue
+        if expired(lead) or lead.get("verification", {}).get("status") == "Closed":
+            continue
+        if lead.get("sources"):  # Already represented by a saved reel or shared link.
+            continue
+        himalayas = next((r for r in records if r.get("source") == "Himalayas" and not r.get("withdrawn")), {})
+        url = himalayas.get("application_url") or lead.get("posting") or ""
+        if not valid_https_url(url):
+            continue
+        job = {**(lead.get("board_job") or {}), **(lead.get("job") or {})}
+        source = himalayas or next((r for r in records if r.get("kind") in {"directory", "employer_board"}), {})
+        name = source.get("source") or lead.get("forum") or job.get("company") or "Employer"
+        tags = ["job", "crawler", name.lower()]
+        if tag and tag.casefold() not in tags:
+            continue
+        if not job.get("work_mode") and re.search(r"\bremote\b", job.get("location", ""), re.I):
+            job["work_mode"] = "Remote"
+        if not job.get("employment_type") and re.search(r"\bintern(?:ship)?\b", job.get("role", ""), re.I):
+            job["employment_type"] = "internship"
+        source_url = source.get("source_url") or lead.get("forum_url") or url
+        result.append(dict(id="job:" + lead["id"], reel_id=lead["id"], kind="crawler_job",
+            reel_url=url, job=job, summary=lead.get("excerpt") or job.get("requirements", "")[:500],
+            tags=tags, source=name, source_url=source_url if valid_https_url(source_url) else url,
+            posted_on=lead.get("posted_on"), created_at=lead.get("first_seen_at") or source.get("first_seen_at") or ""))
+    return result
+
+
 def search_reels(
     user_id: int,
     query: str,
@@ -63,6 +103,10 @@ def search_reels(
         posted_from = max(posted_from or "", (day - timedelta(days=offset)).isoformat())
         posted_to = min(posted_to or day.isoformat(), day.isoformat())
         context = context[:period.start()] + " " + context[period.end():]
+    if re.search(r"\bintern(?:ship)?s?\b", context):
+        jobs_only = True
+        filters.setdefault("employment_type", "intern")
+        context = re.sub(r"\bintern(?:ship)?s?\b", " ", context)
     if job_intent:
         jobs_only = True
         for phrase, mode in (("work from home", "remote"), ("remote", "remote"), ("hybrid", "hybrid"), ("on-site", "on-site")):
@@ -81,13 +125,15 @@ def search_reels(
             context = context[:employer.start()] + " " + context[employer.end():]
     words = re.findall(r"[\w+#.-]+", context)
     rows = []
-    for row in db_get_user_reels(user_id, tag_filter):
+    entries = db_get_user_reels(user_id, tag_filter) + library_jobs(user_id, tag_filter)
+    entries.sort(key=lambda r: str(r.get("created_at") or "").replace(" ", "T"), reverse=True)
+    for row in entries:
         posted = row.get("posted_on")
         if posted_from and (not posted or posted < posted_from):
             continue
         if posted_to and (not posted or posted > posted_to):
             continue
-        job = job_for_reel(row)
+        job = row.get("job") or job_for_reel(row)
         if (jobs_only or filters) and job is None:
             continue
         if any(value not in job.get(key, "").casefold() for key, value in filters.items()):

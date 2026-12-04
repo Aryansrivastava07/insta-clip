@@ -27,7 +27,7 @@ from typing import Literal
 from auth import get_current_user
 from application_store import account_ids, modify, read, active_openings, store_openings
 from job_review import assessment, candidate_facts, expired, review_version
-from career_jobs import crawl_career_sites, rank_matches
+from career_jobs import crawl_career_sites, crawl_public_boards, rank_matches
 from database import db_get_user_by_id, db_get_user_reels
 from jobs import job_for_reel
 from job_automation import PROFILE_FIELDS, apply_matches, form_answer, import_boards
@@ -255,10 +255,23 @@ def crawl_missing_postings(uid):
     return resolved
 
 
+def discovery_targets(state):
+    prefs = dict(state.get("automation", {}))
+    profile = state.get("profile", {})
+    parsed = state.get("parsed_resume", {})
+    if not prefs.get("role"):
+        prefs["role"] = ", ".join(parsed.get("target_roles") or [])
+    if not prefs.get("skills"):
+        prefs["skills"] = profile.get("Skills") or ", ".join(parsed.get("skills") or [])
+    if not prefs.get("location"):
+        prefs["location"] = profile.get("Location", "")
+    return prefs
+
+
 def import_forum_jobs(uid, resolve_links=True, only=None):
     """Fetch matching daily jobs from public job forums and enqueue unique leads."""
     state = read(uid)[1]
-    prefs = state.get("automation", {})
+    prefs = discovery_targets(state)
     if not prefs.get("forums_enabled", True):
         return {"added": 0, "forums_checked": 0, "unavailable": []}
     report = fetch_daily_forum_jobs(
@@ -456,7 +469,9 @@ def merge_career_matches(state, items):
     def eligibility_order(item):
         lead = existing.get(item["posting"]) or {"job": item, "excerpt": item.get("description") or item["excerpt"]}
         return {"Eligible": 0, "Unknown": 1, "Ineligible": 2}[assessment(state, lead)["status"]]
-    ranked = rank_matches(items, state.get("automation", {}), state.get("profile", {}), eligibility_order)
+    if not state.get("automation", {}).get("forums_enabled", True):
+        items = [item for item in items if not item.get("public_board")]
+    ranked = rank_matches(items, discovery_targets(state), state.get("profile", {}), eligibility_order)
     added = 0
     for position, (_, item, reasons) in enumerate(ranked[:50], 1):
         posting = item["posting"]
@@ -465,17 +480,22 @@ def merge_career_matches(state, items):
             continue
         if lead is None:
             key = "career-" + hashlib.sha256(posting.encode()).hexdigest()[:20]
-            lead = leads[key] = dict(id=key, sources={}, discovered_by="career site", posting=posting,
+            lead = leads[key] = dict(id=key, sources={}, discovered_by="career site", posting=posting, first_seen_at=datetime.now(timezone.utc).isoformat(),
                                      status="Open", answers={}, questions=[], snooze="", applied="", confirmation="", resume="")
             added += 1
         if lead.get("discovered_by") == "career site":
             lead.update(job={k: item[k] for k in ("role", "company", "location", "skills", "deadline")},
-                        excerpt=item["excerpt"], forum_url=item["source"])
+                        excerpt=item["excerpt"], forum_url=item["source"], posted_on=item.get("posted_on", ""))
+            if item.get("public_board"):
+                lead.update(public_board=item["public_board"], catalog_checked_on=item["catalog_checked_on"])
             if item.get("contact_email") and not lead.get("contact_email"):
                 lead["contact_email"] = item["contact_email"]
         prefs = state.get("automation", {})
         evidence = []
         for reason in reasons:
+            if reason in {"Early-career title", "India location"}:
+                evidence.append(reason)
+                continue
             if reason == item["role"]:
                 source = prefs.get("role") or prefs.get("skills") or "resume job title"
             elif reason == item["location"]:
@@ -489,10 +509,16 @@ def merge_career_matches(state, items):
 
 def import_career_jobs(uid):
     state = read(uid)[1]
-    prefs = state.get("automation", {})
-    if not (prefs.get("role") or prefs.get("skills") or prefs.get("career_sites") or state.get("profile", {}).get("Resume")):
-        return {"pages": 0, "indexed": 0, "added": 0, "unavailable": []}
-    items, pages, failed = crawl_career_sites(prefs)
+    prefs = discovery_targets(state)
+    profile = state.get("profile", {})
+    items, pages, failed = [], 0, []
+    if prefs.get("career_sites") or prefs.get("role") or prefs.get("skills"):
+        items, pages, failed = crawl_career_sites(prefs)
+    if not prefs.get("career_sites") and prefs.get("forums_enabled", True):
+        public, checked, unavailable = crawl_public_boards(prefs, profile)
+        items.extend(public)
+        pages += checked
+        failed.extend(unavailable)
     store_openings(items, today())
     catalog = recent_openings()
     added = modify(uid, lambda s: merge_career_matches(s, catalog))
@@ -662,17 +688,18 @@ def snapshot(uid, user):
             "leads": [dict(v, review_version=review_version(state, v), eligibility=assessment(state, v), filled_answers={q["label"]: form_answer(q, v, profile) for q in v["questions"]}, action=next_action(v, profile)) for v in state.get("leads", {}).values() if v["status"] != "Open" or not expired(v)]}
 
 
+def match_cached_openings(uid):
+    catalog = recent_openings()
+    if catalog:
+        modify(uid, lambda state: merge_career_matches(state, catalog))
+
+
 @router.get("")
 def queue(user=Depends(get_current_user)):
     uid = user["id"]
     discover(uid)
     modify(uid, prune_cache)
-    state = read(uid)[1]
-    prefs = state.get("automation", {})
-    if (prefs.get("role") or prefs.get("skills") or state.get("profile", {}).get("Resume")
-            or any(lead.get("match_rank") for lead in state.get("leads", {}).values())):
-        catalog = recent_openings()
-        modify(uid, lambda s: merge_career_matches(s, catalog))
+    match_cached_openings(uid)
     return snapshot(uid, user)
 
 

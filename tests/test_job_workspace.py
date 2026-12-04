@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import applications as app
 import application_store as store
+import career_jobs
+import search
 import collector
 import database
 import job_automation
@@ -24,6 +26,45 @@ class WorkspaceRoadmapTests(unittest.TestCase):
         database.init_db()
         self.alice = database.db_create_user("alice", "unused")
         self.bob = database.db_create_user("bob", "unused")
+
+    def test_live_board_shape_to_searchable_library(self):
+        rows = [{"id": n, "title": title, "location": {"name": city},
+                 "absolute_url": f"https://job-boards.greenhouse.io/acme/jobs/{n}",
+                 "content": "Build Python services", "first_published": "2026-12-01T12:00:00Z"}
+                for n, title, city in [(123, "Software Engineer Intern", "Bangalore"),
+                                       (124, "Senior Engineer", "Bangalore"),
+                                       (125, "Software Engineer Intern", "London")]]
+        response = Mock()
+        response.json.return_value = {"jobs": rows}
+        with patch.object(career_jobs, "PUBLIC_BOARDS", ("acme",)), patch.object(career_jobs.requests, "get", return_value=response):
+            self.assertEqual(app.import_career_jobs(self.alice)["added"], 1)
+            self.assertEqual(app.import_career_jobs(self.alice)["added"], 0)
+        matches = search.search_reels(self.alice, "", tag_filter="crawler", jobs_only=True,
+                                      job_filters={"location": "Bangalore", "employment_type": "internship"})
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["reel_url"], rows[0]["absolute_url"])
+        self.assertEqual(matches[0]["posted_on"], "2026-12-01")
+        self.assertEqual(matches[0]["kind"], "crawler_job")
+        self.assertEqual(len(search.search_reels(self.alice, "internships")), 1)
+        self.assertFalse(database.db_get_user_reels(self.alice))
+        self.assertFalse(search.library_jobs(self.bob))
+        store.modify(self.alice, lambda state: state.update(automation={"role": "Dentist"}))
+        app.match_cached_openings(self.alice)
+        self.assertFalse(search.library_jobs(self.alice))
+
+    def test_directory_library_keeps_attribution_and_expiry(self):
+        key = collector.capture_lead(self.alice, "manual", "sample", "https://example.org/jobs/1", "role")
+        def add_source(state):
+            lead = state["leads"][key]
+            lead.update(forum="Himalayas", job={"role":"Analyst"}, source_records=[{
+                "kind":"directory", "source":"Himalayas", "source_url":"https://himalayas.app/companies/acme/jobs/analyst",
+                "application_url":"https://example.org/jobs/1?ref=himalayas"}])
+        store.modify(self.alice, add_source)
+        row, = search.library_jobs(self.alice)
+        self.assertEqual(row["source"], "Himalayas")
+        self.assertTrue(row["reel_url"].endswith("?ref=himalayas"))
+        store.modify(self.alice, lambda state: state["leads"][key]["source_records"][0].update(source_expiry_at=1))
+        self.assertFalse(search.library_jobs(self.alice))
 
     def test_photo_only_duplicate_and_private_job(self):
         collector.sql("INSERT INTO collector_links(user_id,sender,linked_ms) VALUES($1,$2,$3)", self.alice, "tg:12", 0)

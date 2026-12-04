@@ -1,12 +1,13 @@
 """Discover public career pages, index openings, and rank them against saved profiles."""
 from collections import deque
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 import re
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from enricher import crawl_url, search_and_crawl_web
-from job_crawler import _clean_html, _tokenize, extract_hiring_email, location_matches, normalize_gh_url, role_matches, valid_https_url
+from job_crawler import INDIAN_LOCATION, _clean_html, _tokenize, extract_hiring_email, location_matches, normalize_gh_url, role_matches, valid_https_url
 
 
 def posting_url(base, href):
@@ -89,7 +90,7 @@ def page_jobs(page, link_title=""):
                    source=base, deadline="", excerpt=body[:500], description=body, skills="")
 
 
-def hosted_board(url):
+def hosted_board(url, *, report_errors=False):
     """Use the public listing feed when an ATS renders its board in JavaScript."""
     host, path = urlsplit(url).hostname, urlsplit(url).path.strip("/")
     slug = path.split("/")[0]
@@ -113,8 +114,12 @@ def hosted_board(url):
         response.raise_for_status()
         payload = response.json()
     except (ValueError, requests.RequestException):
+        if report_errors:
+            raise
         return []
     rows = payload.get("jobs", payload.get("content", [])) if isinstance(payload, dict) else payload
+    if report_errors and not isinstance(rows, list):
+        raise ValueError("Expected a public jobs list")
     items = []
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or row.get("isListed") is False:
@@ -129,7 +134,7 @@ def hosted_board(url):
         if role and posting:
             loc_val = row.get("location") or (row.get("categories") or {}).get("location")
             if isinstance(loc_val, dict):
-                loc_val = ", ".join(filter(None, [loc_val.get("city"), loc_val.get("country")]))
+                loc_val = loc_val.get("name") or ", ".join(filter(None, [loc_val.get("city"), loc_val.get("country")]))
             elif not loc_val and (row.get("city") or row.get("country")):
                 loc_val = ", ".join(filter(None, [row.get("city"), row.get("country")]))
             location = names(loc_val)
@@ -142,8 +147,41 @@ def hosted_board(url):
             items.append(dict(posting=posting, role=role, company=company_name or slug,
                               location=location.strip(), excerpt=description[:500], description=description,
                               skills="", deadline="", source=url,
+                              posted_on=str(row.get("first_published") or row.get("publishedAt") or "")[:10],
                               **({"contact_email": contact_email} if contact_email else {})))
     return items
+
+
+PUBLIC_BOARDS = ("rubrik", "stripe", "okta", "mongodb", "twilio", "gitlab")
+ENTRY_LEVEL = re.compile(r"\b(?:intern(?:ship)?|graduate|new grad|junior|entry.level|apprentice|associate|engineer i|analyst i)\b", re.I)
+
+
+def starter_match(item):
+    title = item["role"]
+    return bool(INDIAN_LOCATION.search(item["location"]) and ENTRY_LEVEL.search(title)
+                and not re.search(r"\b(?:senior|sr|staff|principal|director|head|lead)\b", title, re.I))
+
+
+def crawl_public_boards(prefs, profile):
+    """Fetch official listings concurrently. Only matching public job data enters the catalog."""
+    def fetch(slug):
+        url = f"https://job-boards.greenhouse.io/{slug}"
+        try:
+            items = hosted_board(url, report_errors=True)
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
+            return [], url
+        for item in items:
+            item["public_board"] = slug
+            item["catalog_checked_on"] = date.today().isoformat()
+        return [item for _, item, _ in rank_matches(items, prefs, profile)[:50]], None
+
+    jobs, unavailable = [], []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for items, failed in pool.map(fetch, PUBLIC_BOARDS):
+            jobs.extend(items)
+            if failed:
+                unavailable.append(failed)
+    return jobs, len(PUBLIC_BOARDS) - len(unavailable), unavailable
 
 
 def crawl_career_sites(prefs):
@@ -202,15 +240,20 @@ def rank_matches(items, prefs, profile, eligibility=None):
     skill_words = set(_tokenize(skills))
     ranked = []
     for item in items:
+        if item.get("public_board") and item.get("catalog_checked_on", "") < (date.today() - timedelta(days=2)).isoformat():
+            continue
         evidence = (item.get("description") or item["excerpt"]) + " " + item["skills"]
         title = item["role"].strip().casefold()
         resume_title = bool(title and title in resume)
         profile_match = role_matches(role, item["role"], evidence, skills) if role or skills else resume_title
-        if not profile_match or not location_matches(location, item["location"]):
+        starter = not (role or skills or resume) and item.get("public_board") and starter_match(item)
+        if not (profile_match or starter) or not location_matches(location, item["location"]):
             continue
         terms = set(_tokenize(item["role"] + " " + evidence))
         hits = sorted(skill_words & terms)
         reasons = ([item["role"]] if role or resume_title else []) + ([item["location"]] if location else []) + hits
+        if starter:
+            reasons = ["Early-career title", "India location"]
         score = len(hits) * 5 + min(8, len(resume_words & terms))
         if role and any(r.strip().casefold() == item["role"].casefold() for r in role.split(",")):
             score += 10

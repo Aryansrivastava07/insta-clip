@@ -220,6 +220,10 @@ def role_matches(target_role: str, title: str, extra_text: str = "", skills: str
     return hits >= min(2, len(skill_tokens))
 
 
+INDIAN_LOCATION = re.compile(r"\b(?:india|bengaluru|bangalore|pune|hyderabad|chennai|mumbai|gurugram|gurgaon|noida|delhi)\b", re.I)
+CITY_ALIASES = (("bengaluru", "bangalore"), ("gurugram", "gurgaon"))
+
+
 def location_matches(target_location: str, job_location: str) -> bool:
     clauses = _split_clauses(target_location)
     if not clauses:
@@ -227,6 +231,10 @@ def location_matches(target_location: str, job_location: str) -> bool:
     loc_cf = (job_location or "").casefold()
     for part in clauses:
         p = part.casefold()
+        if p == "india" and INDIAN_LOCATION.search(loc_cf):
+            return True
+        if any(p in aliases and any(alias in loc_cf for alias in aliases) for aliases in CITY_ALIASES):
+            return True
         if p in loc_cf:
             return True
         if p == "remote" and any(word in loc_cf for word in ("remote", "anywhere", "worldwide", "global", "distributed")):
@@ -809,6 +817,7 @@ def fetch_daily_forum_jobs(
                 "company": item["company"] or item["forum"],
                 "role": item["title"],
                 "location": item["location"],
+                "skills": item.get("tags", ""),
                 "how_to_apply": f"Apply via {item['forum']} / employer link",
                 **({"contact_email": item["contact_email"]} if item.get("contact_email") else {}),
             },
