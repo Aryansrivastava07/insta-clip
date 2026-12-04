@@ -65,16 +65,21 @@ class AutomationSuiteTests(unittest.TestCase):
         himalayas_res.raise_for_status = Mock()
         himalayas_res.json.return_value = {
             "jobs": [{
-                "title": "Senior Python AI Engineer",
+                "title": "Python AI Engineer",
                 "companyName": "OrbitAI",
-                "locationRestrictions": ["Remote"],
+                "locationRestrictions": [],
                 "applicationLink": "https://orbitai.example/apply",
                 "categories": ["Python", "AI"],
+                "seniority": ["Entry-level"],
+                "employmentType": "Full Time",
                 "description": "Send resume to careers@orbitai.example to apply for Python FastAPI role.",
             }]
         }
 
+        requests_seen = []
+
         def fake_get(url, **kwargs):
+            requests_seen.append((url, kwargs))
             if "himalayas.app" in url:
                 return himalayas_res
             raise crawler.requests.RequestException("offline")
@@ -88,7 +93,27 @@ class AutomationSuiteTests(unittest.TestCase):
             )
         self.assertEqual(report["forums_checked"], 1)
         self.assertEqual(len(report["jobs"]), 1)
-        self.assertEqual(report["jobs"][0]["contact_email"], "careers@orbitai.example")
+        self.assertEqual(report["jobs"][0]["contact_email"], "")
+        himalayas_call = next(kwargs for url, kwargs in requests_seen if "himalayas.app" in url)
+        self.assertEqual(himalayas_call["params"]["country"], "IN")
+        self.assertEqual(himalayas_call["params"]["seniority"], "Entry-level")
+
+    def test_himalayas_rejects_non_india_senior_and_expired_listings(self):
+        forum = next(source for source in crawler.JOB_FORUMS if source.name == "Himalayas")
+        response = Mock()
+        response.json.return_value = {"jobs": [
+            {"title":"Entry role", "companyName":"IndiaCo", "locationRestrictions":[],
+             "seniority":["Entry-level"], "applicationLink":"https://himalayas.app/jobs/entry"},
+            {"title":"Senior role", "companyName":"IndiaCo", "locationRestrictions":["India"],
+             "seniority":["Senior"], "applicationLink":"https://himalayas.app/jobs/senior"},
+            {"title":"Foreign role", "companyName":"AwayCo", "locationRestrictions":["United States"],
+             "seniority":["Entry-level"], "applicationLink":"https://himalayas.app/jobs/foreign"},
+            {"title":"Expired role", "companyName":"OldCo", "locationRestrictions":[],
+             "seniority":["Entry-level"], "expiryDate":1,
+             "applicationLink":"https://himalayas.app/jobs/expired"},
+        ]}
+        parsed = crawler._parse_forum_payload(forum, response)
+        self.assertEqual([item["title"] for item in parsed], ["Entry role"])
 
     def test_docx_resume_upload_parse_download_and_profile_autofill(self):
         buf = io.BytesIO()
@@ -188,7 +213,7 @@ class AutomationSuiteTests(unittest.TestCase):
         resume_b64 = base64.b64encode(b"%PDF-1.4 sample resume content").decode("ascii")
         store.modify(self.uid, lambda s: s.update(
             enabled=True,
-            automation={"role": "Python Engineer", "skills": "FastAPI", "location": "Remote", "auto_email_apply": True},
+            automation={"role": "Python Engineer", "skills": "FastAPI", "location": "Remote", "auto_email_apply": True, "email_recipient": "hiring@orbitai.example"},
             smtp={"host": "smtp.gmail.com", "port": 587, "user": "asha@gmail.com", "password": "app-password", "from_email": "asha@gmail.com"},
             profile={"First Name": "Asha", "Last Name": "Rao", "Email": "asha@gmail.com", "Resume": "Python FastAPI engineer"},
             parsed_resume={"name": "Asha Rao", "skills": ["Python", "FastAPI"], "summary": "4 yrs building Python APIs."},
@@ -211,6 +236,10 @@ class AutomationSuiteTests(unittest.TestCase):
             },
         ))
 
+        store.modify(self.uid, lambda s: s["leads"]["lead-auto"].update(verification={"status":"Open", "official_application_url":"https://orbitai.example/jobs/1"}))
+        state = store.read(self.uid)[1]
+        version = apps_mod.review_version(state, state["leads"]["lead-auto"])
+        self.api.post("/api/applications/lead-auto/edit", json={"action":"review", "review_version":version, "label":"Eligible", "value":"Checked listed skills and current resume."}).raise_for_status()
         sent_messages = []
 
         class FakeSMTP:

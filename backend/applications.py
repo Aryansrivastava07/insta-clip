@@ -15,7 +15,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from html import escape
+from html import escape, unescape
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -26,11 +26,22 @@ from typing import Literal
 
 from auth import get_current_user
 from application_store import account_ids, modify, read, active_openings, store_openings
+from job_review import assessment, candidate_facts, expired, review_version
 from career_jobs import crawl_career_sites, rank_matches
 from database import db_get_user_by_id, db_get_user_reels
 from jobs import job_for_reel
 from job_automation import PROFILE_FIELDS, apply_matches, form_answer, import_boards
-from job_crawler import extract_hiring_email, fetch_daily_forum_jobs, find_employer_posting, normalize_gh_url, parse_gh_parts, valid_https_url
+from job_crawler import (
+    JOB_FORUMS,
+    canonical_job_url,
+    extract_hiring_email,
+    fetch_daily_forum_jobs,
+    find_employer_posting,
+    normalize_gh_url,
+    parse_gh_parts,
+    role_matches, location_matches,
+    valid_https_url,
+)
 from referrals import draft_referral_messages, find_company_referrals
 from resume_manager import (
     EMAIL_FIND_RE,
@@ -40,6 +51,7 @@ from resume_manager import (
     parse_resume,
     process_queued_application_emails,
     save_resume_to_workspace,
+    remember_resume,
     send_application_email,
     smtp_sender_ready,
 )
@@ -87,17 +99,34 @@ def discover(uid):
         leads = state.setdefault("leads", {})
         for reel, job, posting, contact_email in candidates:
             key = reel["reel_id"]
-            existing = next((v for v in leads.values() if key in v["sources"] or
-                             (posting and v["posting"] == posting)), None)
+            source_url = reel.get("reel_url") or ""
+            source_host = (urlsplit(source_url).hostname or "").lower()
+            source_name = "Instagram Reel" if source_host.endswith("instagram.com") else "Shared link"
+            canonical_posting = canonical_job_url(posting)
+            source_record = {
+                "kind": "reel" if source_name == "Instagram Reel" else "share",
+                "source": source_name,
+                "source_url": source_url,
+                "application_url": posting,
+                "source_job_id": key,
+                "attribution": source_name,
+                "first_seen_at": reel.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            }
+            existing = next((v for v in leads.values() if key in v["sources"] or any(r.get("reel_id") == key or (r.get("source_url") == source_url and source_url and r.get("kind") in {"manual", "telegram", "reel", "share"}) for r in v.get("source_records", [])) or
+                             (canonical_posting and canonical_job_url(v.get("posting", "")) == canonical_posting)), None)
             if existing:
                 existing["sources"][key] = reel["reel_url"]
+                records = existing.setdefault("source_records", [])
+                if not any(record.get("source_job_id") == key for record in records):
+                    records.append(source_record)
                 existing["job"].update(job)
                 if not existing["posting"]:
                     existing["posting"] = posting
                 if contact_email and not existing.get("contact_email"):
                     existing["contact_email"] = contact_email
                 continue
-            leads[key] = {"id": key, "sources": {key: reel["reel_url"]}, "job": job, "posting": posting,
+            leads[key] = {"id": key, "sources": {key: reel["reel_url"]}, "source_records": [source_record],
+                          "first_seen_at": source_record["first_seen_at"], "job": job, "posting": posting,
                           "status": "Open", "answers": {}, "questions": [], "snooze": "", "applied": "",
                           "confirmation": "", "resume": "",
                           **({"contact_email": contact_email} if contact_email else {})}
@@ -112,7 +141,9 @@ def missing(lead, profile):
 def next_action(lead, profile):
     if lead["status"] != "Open":
         return lead["status"]
-    if lead.get("board_open") is False:
+    if lead.get("referral_until", "") > today():
+        return "Referral wait until " + lead["referral_until"]
+    if lead.get("verification", {}).get("status") == "Closed":
         return "Posting closed"
     if lead.get("automation_note"):
         return lead["automation_note"]
@@ -125,7 +156,7 @@ def next_action(lead, profile):
 
 
 def due_leads(state, day):
-    due = [v for v in state.get("leads", {}).values() if v["status"] == "Open" and v.get("board_open") is not False and v["snooze"] <= day]
+    due = [v for v in state.get("leads", {}).values() if not expired(v) and v["status"] == "Open" and v.get("board_open") is not False and v["snooze"] <= day]
     def priority(lead):
         raw = lead["job"].get("deadline", "").strip()
         for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d %B %Y", "%d %b %Y", "%B %d, %Y"):
@@ -137,6 +168,10 @@ def due_leads(state, day):
     return sorted(due, key=priority)
 
 
+class EmployerQuestions(list):
+    """Keep the employer payload version alongside the editable questions."""
+
+
 def load_questions(url):
     match = GH.fullmatch(url)
     if not match:
@@ -145,8 +180,12 @@ def load_questions(url):
     res = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{number}",
                        params={"questions": "true"}, timeout=12)
     res.raise_for_status()
-    questions = []
-    for q in res.json().get("questions", []):
+    payload = res.json()
+    questions = EmployerQuestions()
+    questions.listing_version = hashlib.sha256(json.dumps([payload.get(k) for k in
+        ("title", "content", "location", "updated_at", "questions")], sort_keys=True).encode()).hexdigest()
+    questions.requirements = re.sub(r"<[^>]*>", " ", unescape(payload.get("content") or ""))[:16000]
+    for q in payload.get("questions", []):
         label = q.get("label")
         if not label:
             continue
@@ -160,14 +199,24 @@ def load_questions(url):
 def save_questions(uid, key, posting, questions):
     gh = parse_gh_parts(posting)
     def update(s):
-        item = s["leads"][key]
-        if item["posting"] == posting:
+        item = s.get("leads", {}).get(key)
+        if item and item["posting"] == posting:
             item["questions"] = questions
+            if isinstance(questions, EmployerQuestions):
+                item["employer_version"] = questions.listing_version
+                item["employer_requirements"] = questions.requirements
             if gh:
                 item.setdefault("board", gh[0])
                 item.setdefault("board_id", gh[1])
                 item["board_open"] = True
                 item.setdefault("board_job", dict(item.get("job", {})))
+                item["verification"] = {
+                    "status": "Open",
+                    "official_application_url": posting,
+                    "requisition_id": gh[1],
+                    "last_verified_at": datetime.now(timezone.utc).isoformat(),
+                    "evidence": "The employer's Greenhouse public API returned this requisition.",
+                }
     modify(uid, update)
 
 
@@ -206,48 +255,143 @@ def crawl_missing_postings(uid):
     return resolved
 
 
-def import_forum_jobs(uid, resolve_links=True):
+def import_forum_jobs(uid, resolve_links=True, only=None):
     """Fetch matching daily jobs from public job forums and enqueue unique leads."""
     state = read(uid)[1]
     prefs = state.get("automation", {})
     if not prefs.get("forums_enabled", True):
         return {"added": 0, "forums_checked": 0, "unavailable": []}
     report = fetch_daily_forum_jobs(
-        prefs,
+        {**prefs, "only_source": only},
         profile_skills=prefs.get("skills", ""),
         limit=25,
         resolve_links=resolve_links,
         resume_text=state.get("profile", {}).get("Resume", ""),
     )
-    store_openings(report.get("openings", []), today())
-    if not report["jobs"]:
-        return {"added": 0, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
+    store_openings([row for row in report.get("openings", []) if not row.get("forum")], today())
+    attempted_at = datetime.now(timezone.utc).isoformat()
+    status_checks = {}
+    if any(row.get("source") == "Himalayas" and row.get("status") == "success" for row in report.get("sources", [])):
+        seen = {j.get("source_job_id") for j in report["jobs"] if j.get("forum") == "Himalayas"}
+        records = sorted((r for lead in state.get("leads", {}).values() if lead["status"] == "Open"
+            for r in lead.get("source_records", []) if r.get("source") == "Himalayas" and not r.get("withdrawn")
+            and r.get("source_job_id") not in seen), key=lambda r: r.get("checked_at", ""))
+        for record in records[:10]:
+            guid = record.get("source_job_id") or ""
+            match = re.fullmatch(r"https://himalayas\.app(/companies/[\w-]+/jobs/[\w-]+)/?", guid)
+            if not match:
+                continue
+            try:
+                response = requests.get("https://himalayas.app/jobs/api" + match[1], timeout=8, allow_redirects=False)
+                if response.status_code in (404, 410):
+                    status_checks[guid] = {"withdrawn": True}
+                elif response.status_code == 200:
+                    payload = response.json()
+                    job = payload.get("job", payload)
+                    if job.get("guid") == guid:
+                        status_checks[guid] = {"source_expiry_at": job.get("expiryDate")}
+            except (ValueError, requests.RequestException, AttributeError):
+                pass
+            status_checks.setdefault(guid, {})["checked_at"] = attempted_at
 
     def merge(s):
         leads = s.setdefault("leads", {})
-        existing_urls = {normalize_gh_url(v.get("posting", "")) for v in leads.values() if v.get("posting")}
-        existing_roles = {
-            ((v.get("job") or {}).get("company", "").casefold().strip(),
-             (v.get("job") or {}).get("role", "").casefold().strip())
-            for v in leads.values()
+        existing_urls = {
+            canonical_job_url(v.get("posting", "")): v
+            for v in leads.values() if canonical_job_url(v.get("posting", ""))
         }
         added = 0
+        duplicates = 0
+        for current in leads.values():
+            for record in current.get("source_records", []):
+                if record.get("source") == "Himalayas":
+                    record.update(status_checks.get(record.get("source_job_id"), {}))
+        source_counts = {}
         for item in report["jobs"]:
-            posting = normalize_gh_url(item["posting"])
-            key = "forum-" + hashlib.sha1(posting.encode()).hexdigest()[:12]
-            if key in leads and item.get("excerpt"):
-                leads[key]["excerpt"] = item["excerpt"]
+            if not valid_https_url(item.get("posting", "")):
+                continue
+            posting = item["posting"] if item.get("forum") == "Himalayas" else normalize_gh_url(item["posting"])
+            canonical = canonical_job_url(posting)
+            source_name = item.get("forum") or "Job feed"
+            source_url = item.get("forum_url") or posting
+            source_job_id = item.get("source_job_id") or ""
+            source_record = {
+                "kind": "directory",
+                "source": source_name,
+                "source_url": source_url,
+                "application_url": item["posting"],
+                "source_job_id": source_job_id,
+                "attribution": "Himalayas API" if source_name == "Himalayas" else source_name,
+                "first_seen_at": attempted_at,
+                "source_updated_at": item.get("source_updated_at"),
+                "source_expiry_at": item.get("source_expiry_at"),
+            }
             job = item["job"]
-            role_key = (job.get("company", "").casefold().strip(), job.get("role", "").casefold().strip())
-            if posting in existing_urls or role_key in existing_roles:
+            counts = source_counts.setdefault(source_name, {"new_records": 0, "duplicates": 0})
+            lead = next((v for v in leads.values() if item.get("board") and item.get("board_id") and
+                         (v.get("board"), v.get("board_id")) == (item["board"], item["board_id"])), None) or (existing_urls.get(canonical) if canonical else None)
+            if lead is None and not canonical:
+                identity = json.dumps([source_name, source_job_id, source_url, job], sort_keys=True)
+                lead = leads.get("forum-" + hashlib.sha1(identity.encode()).hexdigest()[:12])
+            if lead is None and source_job_id:
+                lead = next((
+                    current for current in leads.values()
+                    if any(
+                        source.get("source") == source_name
+                        and source.get("source_job_id") == source_job_id
+                        for source in current.get("source_records", [])
+                    )
+                ), None)
+            if lead is not None:
+                sources = lead.setdefault("source_records", [])
+                lead.setdefault("verification", {
+                    "status": "Unverified",
+                    "official_application_url": "",
+                    "requisition_id": "",
+                    "last_verified_at": None,
+                    "evidence": "Listing source is known; employer status has not been verified.",
+                })
+                previous_source = next((
+                    source for source in sources
+                    if source.get("source") == source_name and (source_job_id and source.get("source_job_id") == source_job_id
+                        or not source_job_id and source.get("source_url") == source_url)
+                ), None)
+                if previous_source:
+                    previous_source.update(source_url=source_url, application_url=item["posting"])
+                    previous_source.pop("withdrawn", None)
+                    previous_source["last_seen_at"] = attempted_at
+                    for field in ("source_updated_at", "source_expiry_at"):
+                        if source_record[field] is not None:
+                            previous_source[field] = source_record[field]
+                else:
+                    sources.append(source_record)
+                for field, value in job.items():
+                    if value and not (lead.get("job") or {}).get(field):
+                        lead.setdefault("job", {})[field] = value
+                if item.get("excerpt") and not lead.get("excerpt"):
+                    lead["excerpt"] = item["excerpt"]
+                duplicates += 1
+                counts["duplicates"] += 1
+                existing_urls[canonical] = lead
                 continue
+            identity = canonical or json.dumps([source_name, source_job_id, source_url, job], sort_keys=True)
+            key = "forum-" + hashlib.sha1(identity.encode()).hexdigest()[:12]
             if key in leads:
-                continue
+                key = "forum-" + hashlib.sha1((canonical + source_name).encode()).hexdigest()[:12]
             lead = {
                 "id": key,
                 "sources": {},
-                "forum": item["forum"],
-                "forum_url": item["forum_url"],
+                "source_records": [source_record],
+                "first_seen_at": attempted_at,
+                "verification": {
+                    "status": "Unverified",
+                    "official_application_url": "",
+                    "requisition_id": "",
+                    "last_verified_at": None,
+                    "evidence": "Imported from a public directory; employer listing not yet verified.",
+                },
+                "forum": source_name,
+                "forum_url": source_url,
                 "excerpt": item.get("excerpt", ""),
                 "discovered_by": "forum",
                 "posting": posting,
@@ -261,16 +405,39 @@ def import_forum_jobs(uid, resolve_links=True):
                 "resume": "",
                 **({"contact_email": item["contact_email"]} if item.get("contact_email") else {}),
             }
-            if item["board"] and item["board_id"]:
-                lead.update(board=item["board"], board_id=item["board_id"], board_open=True, board_job=dict(job))
+            if item.get("board") and item.get("board_id"):
+                lead.update(board=item["board"], board_id=item["board_id"], board_job=dict(job))
             leads[key] = lead
-            existing_urls.add(posting)
-            existing_roles.add(role_key)
+            existing_urls[canonical] = lead
             added += 1
-        return added
+            counts["new_records"] += 1
 
-    added = modify(uid, merge)
-    return {"added": added, "forums_checked": report["forums_checked"], "unavailable": report["unavailable"]}
+        health = s.setdefault("feed_health", {})
+        for result in report.get("sources", []):
+            name = result["source"]
+            previous = health.get(name, {})
+            successful = result["status"] == "success"
+            record = {
+                **previous,
+                "status": result["status"],
+                "last_attempt_at": attempted_at,
+                "records_seen": result.get("records_seen", 0),
+                "new_records": source_counts.get(name, {}).get("new_records", 0),
+                "duplicates": source_counts.get(name, {}).get("duplicates", 0),
+                "error": result.get("error", ""),
+            }
+            if successful:
+                record["last_success_at"] = attempted_at
+                record["snapshot_at"] = result.get("snapshot_at")
+            health[name] = record
+        return added, duplicates
+    added, duplicates = modify(uid, merge)
+    return {
+        "added": added,
+        "duplicates": duplicates,
+        "forums_checked": report["forums_checked"],
+        "unavailable": report["unavailable"],
+    }
 
 
 def recent_openings():
@@ -285,7 +452,11 @@ def merge_career_matches(state, items):
     for lead in leads.values():
         lead.pop("match_reasons", None)
         lead.pop("match_rank", None)
-    ranked = rank_matches(items, state.get("automation", {}), state.get("profile", {}))
+        lead.pop("fit_evidence", None)
+    def eligibility_order(item):
+        lead = existing.get(item["posting"]) or {"job": item, "excerpt": item.get("description") or item["excerpt"]}
+        return {"Eligible": 0, "Unknown": 1, "Ineligible": 2}[assessment(state, lead)["status"]]
+    ranked = rank_matches(items, state.get("automation", {}), state.get("profile", {}), eligibility_order)
     added = 0
     for position, (_, item, reasons) in enumerate(ranked[:50], 1):
         posting = item["posting"]
@@ -302,7 +473,17 @@ def merge_career_matches(state, items):
                         excerpt=item["excerpt"], forum_url=item["source"])
             if item.get("contact_email") and not lead.get("contact_email"):
                 lead["contact_email"] = item["contact_email"]
-        lead.update(match_rank=position, match_reasons=reasons)
+        prefs = state.get("automation", {})
+        evidence = []
+        for reason in reasons:
+            if reason == item["role"]:
+                source = prefs.get("role") or prefs.get("skills") or "resume job title"
+            elif reason == item["location"]:
+                source = prefs.get("location") or state.get("profile", {}).get("Location", "")
+            else:
+                source = "saved skills"
+            evidence.append(f"{reason} (matched against {source})")
+        lead.update(match_rank=position, match_reasons=reasons, fit_evidence=evidence)
     return added
 
 
@@ -333,20 +514,73 @@ def prepare(uid, *, career_search=False):
     if unavailable_notes:
         modify(uid, lambda s: s.update(sync_note=" ".join(unavailable_notes)))
     for item in list(read(uid)[1].get("leads", {}).values()):
-        if item["status"] == "Open" and GH.fullmatch(item["posting"]) and not item["questions"]:
-            try:
-                save_questions(uid, item["id"], item["posting"], load_questions(item["posting"]))
-            except requests.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code in (404, 410):
-                    modify(uid, lambda s, k=item["id"]: s["leads"][k].update(board_open=False))
-                else:
-                    LOG.info("Posting questions unavailable for account %s", uid)
-            except requests.RequestException:
-                LOG.info("Posting questions unavailable for account %s", uid)
+        if item["status"] != "Open" or not GH.fullmatch(item["posting"]):
+            continue
+        def mark_unverified(state, key=item["id"]):
+            lead = state.get("leads", {}).get(key)
+            if not lead or lead.get("posting") != item["posting"]:
+                return
+            verification = dict(lead.get("verification") or {})
+            verification.update(
+                status="Unverified", last_verified_at=datetime.now(timezone.utc).isoformat(),
+                evidence="The employer listing could not be checked; access errors do not imply closure.",
+            )
+            lead["verification"] = verification
 
+        try:
+            save_questions(uid, item["id"], item["posting"], load_questions(item["posting"]))
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (404, 410):
+                def close_listing(state, key=item["id"]):
+                    lead = state.get("leads", {}).get(key)
+                    if lead and lead.get("posting") == item["posting"]:
+                        lead["board_open"] = False
+                        lead["verification"] = {
+                            "status": "Closed",
+                            "official_application_url": item["posting"],
+                            "requisition_id": (parse_gh_parts(item["posting"]) or ("", ""))[1],
+                            "last_verified_at": datetime.now(timezone.utc).isoformat(),
+                            "evidence": f"Employer's Greenhouse API returned HTTP {exc.response.status_code}.",
+                        }
+                modify(uid, close_listing)
+            else:
+                LOG.info("Posting verification unavailable for account %s", uid)
+                modify(uid, mark_unverified)
+        except (requests.RequestException, ValueError):
+            LOG.info("Posting verification unavailable for account %s", uid)
+            modify(uid, mark_unverified)
+
+    alert_verified_matches(uid)
+    modify(uid, prune_cache)
     apply_matches(uid, today(), report["unavailable"])
     user_row = db_get_user_by_id(uid) or {}
     auto_email_prospects(uid, today(), gemini_api_key=user_row.get("gemini_api_key"))
+
+
+def alert_verified_matches(uid):
+    from collector import sql, send_telegram_message
+    prefs = read(uid)[1].get("automation", {})
+    if not prefs.get("telegram_matches") or not (prefs.get("role") or prefs.get("skills")):
+        return
+    linked = sql("SELECT sender FROM collector_links WHERE user_id=$1", uid, rows=True)
+    sender = (linked[0].get("sender") or "") if linked else ""
+    if not sender.startswith("tg:"):
+        return
+    def claim(state):
+        alerts = []
+        for lead in state.get("leads", {}).values():
+            verification = lead.get("verification", {})
+            job = lead.get("board_job") or lead.get("job", {})
+            if (lead.get("match_alerted") or lead["status"] != "Open" or expired(lead)
+                    or verification.get("status") != "Open" or not verification.get("official_application_url")
+                    or not role_matches(prefs.get("role", ""), job.get("role", ""), skills=prefs.get("skills", ""))
+                    or not location_matches(prefs.get("location", ""), job.get("location", ""))):
+                continue
+            lead["match_alerted"] = True
+            alerts.append(f"{job.get('role')} at {job.get('company')}\n{verification['official_application_url']}")
+        return alerts
+    for message in modify(uid, claim):
+        send_telegram_message(sender[3:], message)
 
 
 def smtp_ready():
@@ -375,6 +609,30 @@ def record_sync(uid):
     modify(uid, lambda s: s.update(last_sync_at=datetime.now(IST).isoformat()))
 
 
+def prune_cache(state, source=None):
+    days = state.get("automation", {}).get("retention_days", 0)
+    if not days and source is None:
+        return
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    for key, lead in list(state.get("leads", {}).items()):
+        records = lead.get("source_records", [])
+        def remove(record):
+            if source is not None:
+                return record.get("source") == source
+            if record.get("kind") not in {"directory", "employer_board"} and not lead.get("forum"):
+                return False
+            seen = record.get("last_seen_at") or record.get("first_seen_at")
+            return isinstance(seen, str) and seen < cutoff
+        kept = [r for r in records if not remove(r)]
+        if len(kept) == len(records):
+            continue
+        if not kept and not lead.get("sources") and lead["status"] == "Open" and not any(
+                lead.get(k) for k in ("answers", "attempt", "applied", "queued_email", "eligibility_review", "referrals", "referral_until", "email_sent_at", "snooze")):
+            del state["leads"][key]
+        else:
+            lead["source_records"] = kept
+
+
 def snapshot(uid, user):
     state = read(uid)[1]
     profile = state.get("profile", {})
@@ -392,17 +650,23 @@ def snapshot(uid, user):
             **reminder_status(state), "digest": state.get("digest", ""),
             "sheet": sheet_id(user), "sheet_note": state.get("sheet_note", ""),
             "automation": state.get("automation", {}), "profile_fields": PROFILE_FIELDS,
+            "resume_version": state.get("resume_version"),
+            "resume_versions": {key: v["filename"] for key, v in state.get("resume_versions", {}).items()},
             "parsed_resume": state.get("parsed_resume", {}),
+            "candidate_facts": candidate_facts(state),
+            "feed_names": [f.name for f in JOB_FORUMS],
+            "feed_health": state.get("feed_health", {}),
             "resume_file": {k: v for k, v in resume_file.items() if k != "content_b64"} if resume_file else None,
             "discovery": discovery_status(state),
             "profile": profile, "due": len(due_leads(state, today())),
-            "leads": [dict(v, filled_answers={q["label"]: form_answer(q, v, profile) for q in v["questions"]}, action=next_action(v, profile)) for v in state.get("leads", {}).values()]}
+            "leads": [dict(v, review_version=review_version(state, v), eligibility=assessment(state, v), filled_answers={q["label"]: form_answer(q, v, profile) for q in v["questions"]}, action=next_action(v, profile)) for v in state.get("leads", {}).values() if v["status"] != "Open" or not expired(v)]}
 
 
 @router.get("")
 def queue(user=Depends(get_current_user)):
     uid = user["id"]
     discover(uid)
+    modify(uid, prune_cache)
     state = read(uid)[1]
     prefs = state.get("automation", {})
     if (prefs.get("role") or prefs.get("skills") or state.get("profile", {}).get("Resume")
@@ -433,11 +697,18 @@ def extension_download(user=Depends(get_current_user)):
 class ApplicantSettings(BaseModel):
     profile: dict[str, str]
     boards: list[str] = Field(default_factory=list, max_length=5)
+    lever_boards: list[str] = Field(default_factory=list, max_length=10)
+    ashby_boards: list[str] = Field(default_factory=list, max_length=10)
+    disabled_sources: list[str] = Field(default_factory=list, max_length=20)
+    retention_days: int = Field(default=0, ge=0, le=730)
+    telegram_matches: bool = False
+    email_recipient: str = Field(default="", max_length=254)
     career_sites: list[str] = Field(default_factory=list, max_length=10)
     role: str = Field(default="", max_length=100)
     location: str = Field(default="", max_length=100)
     skills: str = Field(default="", max_length=300)
     forums_enabled: bool = True
+    himalayas_enabled: bool = True
     submit: bool = False
     auto_email_apply: bool = False
     auto_email_max: int = Field(default=3, ge=1, le=10)
@@ -451,6 +722,10 @@ class ApplicantSettings(BaseModel):
 @router.put("/profile")
 def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
     boards = list(dict.fromkeys(b.strip().lower() for b in req.boards if b.strip()))
+    if any(not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", b) for b in req.lever_boards + req.ashby_boards):
+        raise HTTPException(422, "Enter employer board names.")
+    if req.email_recipient and not EMAIL_FIND_RE.fullmatch(req.email_recipient):
+        raise HTTPException(422, "Enter a valid automatic email recipient.")
     sites = list(dict.fromkeys(url.strip() for url in req.career_sites if url.strip()))
     if any(len(url) > 2048 or not valid_https_url(url) for url in sites):
         raise HTTPException(422, "Enter a public HTTPS URL for each career site.")
@@ -464,18 +739,31 @@ def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
         raise HTTPException(422, "Invalid application profile field.")
     def save(s):
         profile = s.setdefault("profile", {})
+        resume_changed = "Resume" in req.profile and req.profile["Resume"].strip() != profile.get("Resume", "")
+        if resume_changed:
+            remember_resume(s)
+            s.pop("resume_file", None)
+            s.pop("parsed_resume", None)
         for key, value in req.profile.items():
             if value.strip():
                 profile[key] = value.strip()
             else:
                 profile.pop(key, None)
+        if resume_changed:
+            remember_resume(s)
+        if req.telegram_matches and not s.get("automation", {}).get("telegram_matches"):
+            for lead in s.get("leads", {}).values():
+                if lead.get("verification", {}).get("status") == "Open":
+                    lead["match_alerted"] = True
         s["automation"] = dict(
-            boards=boards,
+            boards=boards, lever_boards=list(dict.fromkeys(req.lever_boards)), ashby_boards=list(dict.fromkeys(req.ashby_boards)),
+            retention_days=req.retention_days, disabled_sources=req.disabled_sources, telegram_matches=req.telegram_matches, email_recipient=req.email_recipient.lower(),
             career_sites=sites,
             role=req.role.strip(),
             location=req.location.strip(),
             skills=req.skills.strip(),
             forums_enabled=req.forums_enabled,
+            himalayas_enabled=req.himalayas_enabled,
             submit=req.submit,
             auto_email_apply=req.auto_email_apply,
             auto_email_max=req.auto_email_max,
@@ -497,6 +785,37 @@ def save_profile(req: ApplicantSettings, user=Depends(get_current_user)):
     return {"saved": True}
 
 
+class SourceRequest(BaseModel):
+    source: str = Field(max_length=110)
+
+
+@router.post("/sources/sync")
+def sync_source(req: SourceRequest, user=Depends(get_current_user)):
+    uid = user["id"]
+    prefs = read(uid)[1].get("automation", {})
+    if req.source in {f.name for f in JOB_FORUMS}:
+        if req.source in prefs.get("disabled_sources", []) or not prefs.get("forums_enabled", True) or (
+                req.source == "Himalayas" and not prefs.get("himalayas_enabled", True)):
+            raise HTTPException(409, "Enable this source before syncing.")
+        return import_forum_jobs(uid, only=req.source)
+    configured = {f"{provider}/{b}" for provider, field in (("Greenhouse", "boards"), ("Lever", "lever_boards"),
+                  ("Ashby", "ashby_boards")) for b in prefs.get(field, [])}
+    if req.source not in configured:
+        raise HTTPException(404, "Source is not configured.")
+    report = import_boards(uid, req.source)
+    alert_verified_matches(uid)
+    return report
+
+
+@router.post("/sources/clear")
+def clear_source(req: SourceRequest, user=Depends(get_current_user)):
+    def clear(state):
+        state.get("feed_health", {}).pop(req.source, None)
+        prune_cache(state, source=req.source)
+    modify(user["id"], clear)
+    return {"cleared": True}
+
+
 @router.post("/discover")
 def refresh_boards(user=Depends(get_current_user)):
     uid = user["id"]
@@ -511,6 +830,7 @@ def refresh_boards(user=Depends(get_current_user)):
                 save_questions(uid, item["id"], item["posting"], load_questions(item["posting"]))
             except requests.RequestException:
                 continue
+    alert_verified_matches(uid)
     return {
         "added": board_report["added"] + forum_report["added"] + careers["added"],
         "career_pages": careers["pages"], "career_indexed": careers["indexed"],
@@ -590,11 +910,12 @@ def preferences(req: Preferences, user=Depends(get_current_user)):
 
 
 class Edit(BaseModel):
-    action: Literal["posting", "answer", "snooze", "resume", "filed", "skip", "check", "contact_email", "company"]
+    action: Literal["posting", "answer", "snooze", "resume", "filed", "skip", "check", "contact_email", "company", "review", "referral_first", "release", "role", "location"]
     value: str = Field(default="", max_length=12000)
     label: str = Field(default="", max_length=300)
     remember: bool = False
     resume_version: str = Field(default="", max_length=200)
+    review_version: str = Field(default="", max_length=64)
 
 
 @router.post("/{key}/edit")
@@ -612,6 +933,29 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
         if not lead:
             raise HTTPException(404, "Application not found.")
         lead.pop("automation_note", None)
+        if req.action == "review":
+            if req.label not in {"Eligible", "Ineligible", "Unknown"} or not value:
+                raise HTTPException(422, "Record the mandatory requirements and supporting evidence.")
+            version = review_version(s, lead)
+            if req.review_version != version:
+                raise HTTPException(409, "Refresh the posting and resume before saving this review.")
+            lead["eligibility_review"] = dict(status=req.label, evidence=value[:2000], version=version)
+            return False
+        if req.action in {"referral_first", "release"}:
+            if lead["status"] != "Open" or lead.get("attempt") or lead.get("queued_email"):
+                raise HTTPException(409, "This application is already in progress.")
+            if req.action == "release":
+                lead.pop("referral_until", None)
+            else:
+                if not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 90:
+                    raise HTTPException(422, "Choose a wait of 1 to 90 days.")
+                lead["referral_until"] = (datetime.now(timezone.utc).date() + timedelta(days=int(value))).isoformat()
+            return False
+        if req.action in {"role", "location"}:
+            if not value:
+                raise HTTPException(422, "Enter a value.")
+            lead.setdefault("job", {})[req.action] = value[:200]
+            return False
         if req.action == "company":
             lead.setdefault("job", {})["company"] = value[:200]
             lead.pop("referrals", None)
@@ -623,16 +967,42 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
                 lead.pop("contact_email", None)
             return False
         if req.action == "posting":
+            canonical_posting = canonical_job_url(value)
             duplicate = next((v for v in s["leads"].values()
-                              if v["id"] != key and v["posting"] == value), None)
+                              if canonical_posting and v["id"] != key and canonical_job_url(v.get("posting", "")) == canonical_posting), None)
             if duplicate:
+                if lead["status"] != "Open" or any(lead.get(k) for k in ("attempt", "applied", "queued_email", "referral_until", "eligibility_review")):
+                    raise HTTPException(409, "Another record tracks this posting. Keep the application history here.")
                 duplicate["sources"].update(lead["sources"])
                 duplicate["answers"] = {**lead["answers"], **duplicate["answers"]}
+                duplicate_sources = duplicate.setdefault("source_records", [])
+                for source in lead.get("source_records", []):
+                    if not any(
+                        existing_source.get("source_job_id") == source.get("source_job_id")
+                        and existing_source.get("source") == source.get("source")
+                        for existing_source in duplicate_sources
+                    ):
+                        duplicate_sources.append(source)
                 del s["leads"][key]
                 return True
             if lead["posting"] != value:
-                lead.update(posting=value, questions=[], answers={})
+                lead.update(
+                    posting=value,
+                    questions=[],
+                    answers={},
+                    board_open=False,
+                    verification={
+                        "status": "Unverified",
+                        "official_application_url": "",
+                        "requisition_id": "",
+                        "last_verified_at": None,
+                        "evidence": "The application URL changed and must be checked against the employer listing.",
+                    },
+                )
                 lead.pop("board", None)
+                lead.pop("board_id", None)
+                lead.pop("employer_requirements", None)
+                lead.pop("employer_version", None)
                 lead.pop("board_job", None)
         elif req.action == "answer":
             if not req.label.strip() or not value:
@@ -643,6 +1013,8 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
         elif req.action == "snooze":
             lead["snooze"] = (datetime.now(IST).date() + timedelta(days=1)).isoformat()
         elif req.action == "resume":
+            if lead.get("applied") or lead.get("attempt"):
+                raise HTTPException(409, "An existing application attempt requires manual follow-up.")
             lead.update(status="Open", snooze="", applied="", confirmation="")
         elif req.action == "filed":
             lead.update(status="Filed", applied=lead["applied"] or today(), confirmation=value, resume=req.resume_version)
@@ -653,8 +1025,23 @@ def edit(key: str, req: Edit, user=Depends(get_current_user)):
     if req.action == "posting" and GH.fullmatch(value):
         try:
             save_questions(uid, key, value, load_questions(value))
-        except requests.RequestException:
-            return {"message": "Posting saved. Questions could not be loaded yet."}
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (404, 410):
+                gh = parse_gh_parts(value)
+                modify(uid, lambda s: s.get("leads", {}).get(key, {}).update(
+                    board_open=False,
+                    verification={
+                        "status": "Closed",
+                        "official_application_url": value,
+                        "requisition_id": gh[1] if gh else "",
+                        "last_verified_at": datetime.now(timezone.utc).isoformat(),
+                        "evidence": f"Employer's Greenhouse API returned HTTP {exc.response.status_code}.",
+                    },
+                ))
+                return {"message": "Posting saved, but the employer API reports it closed."}
+            return {"message": "Posting saved. Employer status could not be verified yet."}
+        except (requests.RequestException, ValueError):
+            return {"message": "Posting saved. Employer status could not be verified yet."}
     return {"saved": True}
 
 
@@ -706,11 +1093,27 @@ def download_resume(user=Depends(get_current_user)):
     )
 
 
+@router.post("/resume/versions/{version}")
+def select_resume_version(version: str, user=Depends(get_current_user)):
+    def select(state):
+        saved = state.get("resume_versions", {}).get(version)
+        if not saved:
+            raise HTTPException(404, "Resume version not found.")
+        remember_resume(state)
+        state.setdefault("profile", {})["Resume"] = saved["text"]
+        state.update(resume_version=version, parsed_resume=saved["parsed"], resume_file=saved["file"])
+    modify(user["id"], select)
+    return {"selected": version}
+
+
 @router.delete("/resume")
 def delete_resume(user=Depends(get_current_user)):
     def clear(s):
         s.pop("resume_file", None)
         s.pop("parsed_resume", None)
+        s.pop("resume_versions", None)
+        s.pop("resume_version", None)
+        s.get("profile", {}).pop("Resume", None)
     modify(user["id"], clear)
     return {"deleted": True}
 
@@ -731,6 +1134,10 @@ def get_or_build_referrals(key: str, req: ReferralReq, user=Depends(get_current_
     parsed_resume = state.get("parsed_resume")
     gemini_key = user.get("gemini_api_key")
 
+    if lead.get("applied") or lead["status"] == "Filed":
+        job = lead.get("job") or {}
+        message = f"Hi, I applied for {job.get('role') or 'the opening'} at {job.get('company') or 'your company'}. Could you point me to the right person to follow up with?"
+        return {"dm_message": message, "connection_note": message[:295], "contacts": []}
     cached = lead.get("referrals")
     if cached and not req.refresh:
         contacts = cached.get("contacts") or []
@@ -773,6 +1180,8 @@ def get_email_draft(key: str, user=Depends(get_current_user)):
     lead = state.get("leads", {}).get(key)
     if not lead:
         raise HTTPException(404, "Application not found.")
+    if lead.get("applied") or lead.get("attempt") or lead["status"] != "Open":
+        raise HTTPException(409, "Use the referral follow-up for this application.")
     job = lead.get("job") or {}
     to_email = (lead.get("contact_email") or job.get("contact_email") or "").strip()
     draft = draft_application_email(
@@ -811,10 +1220,19 @@ def send_app_email(key: str, req: SendAppEmailReq, user=Depends(get_current_user
     lead = state.get("leads", {}).get(key)
     if not lead:
         raise HTTPException(404, "Application not found.")
+    if lead["status"] != "Open" or lead.get("attempt") or lead.get("applied") or lead.get("queued_email") or lead.get("referral_until", "") > today():
+        raise HTTPException(409, "This application is on hold or already submitted.")
     if not smtp_sender_ready(state):
         raise HTTPException(422, "Configure your sender SMTP credentials (e.g. Gmail App Password) in Resume & Auto first.")
 
     resume_name = (state.get("resume_file") or {}).get("filename") or "Resume text"
+    def claim(current):
+        item = current.get("leads", {}).get(key)
+        if item != lead or current.get("profile") != state.get("profile") or current.get("resume_file") != state.get("resume_file"):
+            raise HTTPException(409, "The application changed. Review the latest draft.")
+        item["attempt"] = dict(channel="Email", recipient=to_email, started_at=datetime.now(IST).isoformat())
+        item["status"] = "Check confirmation"
+    modify(uid, claim)
     try:
         send_application_email(
             to_email=to_email,
@@ -825,7 +1243,7 @@ def send_app_email(key: str, req: SendAppEmailReq, user=Depends(get_current_user
             smtp_config=state.get("smtp"),
         )
     except OSError as exc:
-        if os.getenv("JOB_SCHEDULER") == "external":
+        if os.getenv("JOB_SCHEDULER") == "external" and exc.errno in {101, 111, 10051, 10061}:
             def queue_it(s):
                 cur = s.get("leads", {}).get(key)
                 if cur:
@@ -835,6 +1253,7 @@ def send_app_email(key: str, req: SendAppEmailReq, user=Depends(get_current_user
                         "subject": req.subject.strip(),
                         "body": req.body.strip(),
                         "status": "queued",
+                        "resume_version": review_version(state, lead),
                         "queued_at": datetime.now(IST).isoformat(),
                     }
                     cur["automation_note"] = f"Email to {to_email} queued for external GitHub Actions runner."

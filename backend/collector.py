@@ -15,6 +15,8 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import database
+from application_store import modify
+from job_crawler import canonical_job_url, parse_gh_parts
 from auth import get_current_user
 
 router = APIRouter()
@@ -130,7 +132,7 @@ def collection(user=Depends(get_current_user)):
     active = raw_active if raw_active.startswith("tg:") else ""
     candidate = raw_candidate if (raw_candidate.startswith("tg:") and link.get("expires", 0) > time.time()) else ""
     shares = sql(
-        "SELECT title,url,media_id,received_ms FROM collector_shares WHERE user_id=$1 ORDER BY received_ms DESC,event_key",
+        "SELECT event_key,title,url,media_id,received_ms FROM collector_shares WHERE user_id=$1 ORDER BY received_ms DESC,event_key",
         uid,
         rows=True,
     )
@@ -147,6 +149,24 @@ def collection(user=Depends(get_current_user)):
         "expires": link.get("expires", 0),
         "shares": shares,
     }
+
+
+@router.delete("/api/collector/shares/{event_key}")
+def delete_share(event_key: str, user=Depends(get_current_user)):
+    uid = user["id"]
+    def forget(state):
+        for key, lead in list(state.get("leads", {}).items()):
+            records = lead.get("source_records", [])
+            kept = [r for r in records if (r.get("kind"), r.get("source_job_id")) != ("telegram", event_key)]
+            if len(kept) == len(records):
+                continue
+            lead["source_records"] = kept
+            if not kept and not lead.get("sources") and lead.get("status") == "Open" and not any(
+                    lead.get(k) for k in ("attempt", "eligibility_review", "referrals", "answers", "queued_email", "snooze", "referral_until")):
+                del state["leads"][key]
+    modify(uid, forget)
+    sql("DELETE FROM collector_shares WHERE user_id=$1 AND event_key=$2", uid, event_key)
+    return {"deleted": True}
 
 
 @router.post("/api/collector/code")
@@ -240,6 +260,36 @@ def _extract_telegram_urls(msg: dict, text: str) -> list[str]:
     return seen
 
 
+def capture_lead(uid, kind, event_id, url, text, media_id=""):
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    def job_link(value):
+        if not safe_link(value):
+            return False
+        parts = urlsplit(value)
+        return bool(parse_gh_parts(value) or re.search(r"/(?:jobs?|careers?|postings?|positions?)/[^/]", parts.path, re.I)
+                    or (parts.hostname in {"jobs.lever.co", "jobs.ashbyhq.com"} and len(parts.path.strip("/").split("/")) >= 2))
+    links = {v for v in _extract_telegram_urls({}, text) if job_link(v)}
+    posting = url if job_link(url) else next(iter(links)) if len(links) == 1 else ""
+    reel_key = "share-" + fingerprint(url or text.strip())[:12]
+    canonical = canonical_job_url(posting)
+    def save(state):
+        leads = state.setdefault("leads", {})
+        key = kind + "-" + fingerprint(event_id)[:20]
+        lead = next((item for item in leads.values() if (kind == "manual" and event_id in item.get("sources", {}))
+                    or (canonical and canonical_job_url(item.get("posting", "")) == canonical)
+                    or any(r.get("kind") == kind and r.get("source_job_id") == event_id for r in item.get("source_records", []))), None)
+        if lead is None:
+            lead = leads[key] = dict(id=key, sources={}, job={}, excerpt=text[:2000], posting=posting,
+                status="Open", first_seen_at=now, questions=[], answers={}, snooze="", applied="", confirmation="", resume="",
+                verification=dict(status="Unverified", evidence="Captured for review. Confirm employer and requirements."))
+        records = lead.setdefault("source_records", [])
+        if not any(r.get("kind") == kind and r.get("source_job_id") == event_id for r in records):
+            records.append(dict(kind=kind, source=kind.title(), source_url=url, application_url=posting,
+                                source_job_id=event_id, reel_id=reel_key, first_seen_at=now, media_id=media_id))
+        return lead["id"]
+    return modify(uid, save)
+
+
 def process_telegram_update(payload: dict):
     msg = payload.get("message") or payload.get("edited_message")
     if not isinstance(msg, dict):
@@ -281,25 +331,29 @@ def process_telegram_update(payload: dict):
         return None
 
     urls = _extract_telegram_urls(msg, text)
-    if not urls and not text:
+    photos = msg.get("photo") or []
+    image = photos[-1] if photos else msg.get("document") or {}
+    media_id = image.get("file_id", "") if photos or str(image.get("mime_type", "")).startswith("image/") else ""
+    if not urls and not text and not media_id:
         return ("reply", chat_id, "Send an Instagram Reel link, a job URL, or job details to index.")
 
     items = [(i, u) for i, u in enumerate(urls)] if urls else [(0, "")]
     queued = []
     for index, url in items:
         event_key = fingerprint(json.dumps(["tg", chat_id, msg_id, index]))
-        title = (text or url)[:2000]
+        title = (text or url or "Screenshot awaiting job details")[:2000]
+        capture_lead(uid, "telegram", event_key, url, title, media_id)
         inserted = sql(
             """INSERT INTO collector_shares(event_key,title,url,media_id,received_ms,user_id)
                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(event_key) DO NOTHING""",
             event_key,
             title,
             safe_link(url),
-            "",
+            media_id,
             stamp,
             uid,
         )
-        if inserted:
+        if inserted and (text or url):
             queued.append((uid, url, text, chat_id))
     if not queued:
         return None

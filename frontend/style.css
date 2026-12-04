@@ -382,6 +382,9 @@ body {
 .clean-form input:focus, .clean-form textarea:focus { outline: none; border-color: var(--accent); }
 .two-col-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
 .check-row { display: flex !important; align-items: center; gap: 8px !important; color: var(--text-main) !important; font-size: 12.5px !important; cursor: pointer; }
+.feed-health { display: grid; gap: 6px; padding: 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-canvas); }
+.feed-health-row { display: grid; gap: 2px; font-size: 11.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+.feed-health-row strong { color: var(--text-main); font-size: 12px; }
 .divider { height: 1px; background: var(--border); margin: 4px 0; }
 .section-mini-title { font-size: 12.5px; font-weight: 600; color: var(--text-main); }
 
@@ -461,4 +464,14 @@ body {
   .status-pill { display: none; }
   .main-content { padding: 14px 12px 72px; }
   .auto-grid, .reels-grid { grid-template-columns: 1fr; }
+}
+
+.jobs-split > *, .workbench-section, .job-filters select { min-width: 0; }
+.workbench-section { overflow-wrap: anywhere; }
+.workbench-section label { display: grid; gap: 4px; margin: 6px 0; }
+.workbench-section textarea { max-width: 100%; }
+@media (max-width: 640px) {
+  .jobs-split { grid-template-columns: minmax(0, 1fr); }
+  .detail-header, .workbench-head, .command-actions, .status-segmented { flex-wrap: wrap; }
+  .detail-actions { max-width: 100%; }
 }

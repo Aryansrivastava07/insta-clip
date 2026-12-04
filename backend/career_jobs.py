@@ -194,7 +194,7 @@ def crawl_career_sites(prefs):
     return list(jobs.values()), pages, sorted(set(failed))
 
 
-def rank_matches(items, prefs, profile):
+def rank_matches(items, prefs, profile, eligibility=None):
     role, skills = prefs.get("role", ""), prefs.get("skills", "")
     location = prefs.get("location", "") or profile.get("Location", "")
     resume_words = set(_tokenize(profile.get("Resume", "")))
@@ -215,4 +215,4 @@ def rank_matches(items, prefs, profile):
         if role and any(r.strip().casefold() == item["role"].casefold() for r in role.split(",")):
             score += 10
         ranked.append((score, item, reasons))
-    return sorted(ranked, key=lambda row: (-row[0], row[1]["role"], row[1]["posting"]))
+    return sorted(ranked, key=lambda row: ((eligibility(row[1]) if eligibility else 0), -row[0], row[1]["role"], row[1]["posting"]))

@@ -1,4 +1,5 @@
 """Resume file parsing, durable storage, and automated job application emailing."""
+import hashlib
 import base64
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -13,6 +14,7 @@ import ssl
 import zipfile
 from defusedxml import ElementTree as SafeET
 
+from job_review import ready, review_version
 from application_store import modify, read
 from job_crawler import location_matches, role_matches
 
@@ -150,7 +152,13 @@ def _heuristic_parse_resume(text: str) -> dict:
     exp_m = re.search(r"\b(\d+\+?\s*years?(?:\s+of)?\s+experience)\b", text or "", re.I)
     summary_lines = [ln for ln in lines[1:12] if len(ln) > 35 and "@" not in ln][:2]
 
+    labeled = {}
+    for field in ("Degree", "Graduation year", "Employment dates", "Full-time years", "Internships", "Projects", "Availability"):
+        match = re.search(rf"^{re.escape(field)}\s*:\s*([^\r\n]+)", text or "", re.I | re.M)
+        if match:
+            labeled[field.lower().replace(" ", "_").replace("-", "_")] = match[1].strip()[:500]
     return {
+        **labeled,
         "first_name": first_name,
         "last_name": last_name,
         "name": f"{first_name} {last_name}".strip(),
@@ -233,6 +241,18 @@ Return ONLY valid JSON with these exact keys:
     return parsed
 
 
+def remember_resume(state):
+    text = state.get("profile", {}).get("Resume", "")
+    file = state.get("resume_file") or {}
+    if not text and not file:
+        return
+    version = hashlib.sha256(json.dumps([text, file.get("filename"), file.get("content_b64")]).encode()).hexdigest()
+    state.setdefault("resume_versions", {}).setdefault(version, dict(
+        filename=file.get("filename") or "Pasted resume", text=text, file=file,
+        parsed=state.get("parsed_resume") or {}))
+    state["resume_version"] = version
+
+
 def save_resume_to_workspace(uid: int, filename: str, mime_type: str, raw_bytes: bytes | None, parsed: dict) -> dict:
     """Persist parsed resume data + optional original file bytes into JobWorkspace."""
     now_iso = datetime.now(IST).isoformat()
@@ -247,6 +267,7 @@ def save_resume_to_workspace(uid: int, filename: str, mime_type: str, raw_bytes:
         }
 
     def update(state: dict):
+        remember_resume(state)
         profile = state.setdefault("profile", {})
         field_map = {
             "First Name": parsed.get("first_name"),
@@ -266,6 +287,9 @@ def save_resume_to_workspace(uid: int, filename: str, mime_type: str, raw_bytes:
         state["parsed_resume"]["updated_at"] = now_iso
         if encoded_file is not None:
             state["resume_file"] = encoded_file
+        else:
+            state.pop("resume_file", None)
+        remember_resume(state)
 
         prefs = state.setdefault("automation", {})
         if not prefs.get("role") and parsed.get("target_roles"):
@@ -314,44 +338,11 @@ def draft_application_email(
     resume_text = (profile.get("Resume") or "").strip()
     cover_note = (profile.get("Cover Letter") or "").strip()
 
-    api_key = (gemini_api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
-    if api_key and (resume_text or summary):
-        try:
-            from google import genai
-            client = genai.Client(api_key=api_key)
-            prompt = f"""Write a concise, polished job application email to a hiring team.
-Role: {role}
-Company: {company}
-Job context: {excerpt[:600] or posting}
-Candidate Name: {full_name}
-Top Skills: {skills}
-Resume Highlights: {summary or resume_text[:1000]}
-Links: {linkedin} {website}
-Phone: {phone}
-
-Return strict JSON:
-{{
-  "subject": "Application for {role} - {full_name}",
-  "body": "120-160 word tailored application email mentioning attached resume, 2 relevant strengths, and clean sign-off with links/phone."
-}}"""
-            res = client.models.generate_content(model="gemini-2.5-flash", contents=[prompt])
-            raw = (res.text or "").strip()
-            if raw.startswith("```"):
-                raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                raw = re.sub(r"\s*```$", "", raw)
-            data = json.loads(raw)
-            subj = (data.get("subject") or "").strip()
-            body = (data.get("body") or "").strip()
-            if subj and body:
-                return {"subject": subj[:180], "body": body}
-        except Exception:
-            pass
-
     subject = f"Application for {role} — {full_name}"
     if cover_note:
         intro = cover_note[:900]
     else:
-        skill_clause = f", with hands-on experience in {skills}" if skills else ""
+        skill_clause = f", with listed skills in {skills}" if skills else ""
         highlight_clause = f"\n\n{summary}" if summary else ""
         intro = (
             f"Hi {company} Hiring Team,\n\n"
@@ -510,7 +501,12 @@ def process_queued_application_emails(uid: int) -> int:
             continue
         def claim(s):
             cur = s.get("leads", {}).get(key)
-            if not cur or not cur.get("queued_email") or cur["queued_email"].get("status") == "sending":
+            if cur != lead or cur.get("applied") or cur["status"] not in {"Open", "Check confirmation"}:
+                return False
+            if queued.get("resume_version") and queued["resume_version"] != review_version(s, cur):
+                cur["automation_note"] = "The queued draft changed. Review before sending."
+                return False
+            if cur.get("referral_until", "") > datetime.now(IST).date().isoformat():
                 return False
             cur["queued_email"]["status"] = "sending"
             return True
@@ -547,7 +543,8 @@ def process_queued_application_emails(uid: int) -> int:
             def finish_err(s):
                 cur = s.get("leads", {}).get(key)
                 if cur and cur.get("queued_email"):
-                    cur["queued_email"]["status"] = "queued"
+                    cur.update(status="Check confirmation")
+                    cur["queued_email"]["status"] = "uncertain"
                     cur["automation_note"] = f"Email runner error ({type(exc).__name__})."
             modify(uid, finish_err)
     return sent
@@ -572,7 +569,7 @@ def auto_email_prospects(uid: int, day: str, gemini_api_key: str | None = None, 
             continue
         job = lead.get("job") or {}
         to_email = (lead.get("contact_email") or job.get("contact_email") or "").strip().lower()
-        if not to_email or not EMAIL_FIND_RE.fullmatch(to_email):
+        if to_email != prefs.get("email_recipient") or not ready(state, lead) or not EMAIL_FIND_RE.fullmatch(to_email):
             continue
 
         # Must match preferences or come from a user-saved reel/share
@@ -586,8 +583,9 @@ def auto_email_prospects(uid: int, day: str, gemini_api_key: str | None = None, 
 
         def claim(s):
             cur = s.get("leads", {}).get(key)
-            if not cur or cur.get("status") != "Open" or cur.get("email_sent_at"):
+            if cur != lead or not ready(s, cur) or s.get("automation") != prefs or not s.get("enabled") or s.get("profile") != profile:
                 return False
+            cur["attempt"] = {"channel": "Email", "recipient": to_email, "started_at": datetime.now(IST).isoformat()}
             cur["email_sent_at"] = "claiming"
             return True
 
@@ -629,7 +627,7 @@ def auto_email_prospects(uid: int, day: str, gemini_api_key: str | None = None, 
             def finish_err(s):
                 cur = s.get("leads", {}).get(key)
                 if cur and cur.get("email_sent_at") == "claiming":
-                    cur.pop("email_sent_at", None)
+                    cur.update(status="Check confirmation", email_sent_at="uncertain")
                     cur["automation_note"] = f"Email send failed ({type(exc).__name__})."
             modify(uid, finish_err)
 

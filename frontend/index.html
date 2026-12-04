@@ -63,7 +63,7 @@
             Library
           </button>
           <button type="button" class="nav-tab" data-tab="automation" onclick="switchWorkspaceTab('automation')">
-            Resume &amp; Auto
+            Integrations &amp; Résumés
           </button>
         </nav>
       </div>
@@ -102,6 +102,10 @@
 
         <p role="status" id="discoveryStatus" class="status-banner hidden"></p>
 
+        <div class="job-filters">            <label>Show <select id="jobFilter"><option value="">All jobs</option><option>New this week</option><option>Verified open</option><option>Eligible</option><option>Ineligible</option><option>Unknown</option></select></label>
+            <label>Location<select id="jobLocation"></select></label>
+              <label>Source<select id="jobSource"></select></label><label>Experience<select id="jobExperience"></select></label>
+        </div>
         <div class="jobs-controls">
           <div class="search-box compact">
             <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
@@ -206,7 +210,7 @@
 
             <div class="filter-actions" style="margin-top: 10px;">
               <button type="button" class="btn btn-secondary btn-sm hidden" id="resumeDownloadBtn" onclick="downloadStoredResume()">Download Stored Resume</button>
-              <button type="button" class="btn btn-secondary btn-sm hidden" id="resumeDeleteBtn" onclick="deleteStoredResume()">Remove File</button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="resumeDeleteBtn" onclick="deleteStoredResume()">Delete saved résumés</button>
               <button type="button" class="btn btn-secondary btn-sm" onclick="togglePasteResume()">Paste Text Instead</button>
             </div>
 
@@ -215,6 +219,7 @@
               <button type="button" class="btn btn-primary btn-sm" style="margin-top: 8px;" onclick="parsePastedResume()">Parse &amp; Save Text</button>
             </div>
 
+            <div id="resumeVersions"></div>
             <div id="parsedResumeSummary" class="parsed-summary hidden"></div>
           </div>
 
@@ -237,17 +242,27 @@
                 <label>Target roles<input name="role" placeholder="e.g. Python Developer, AI Engineer"></label>
                 <label>Core skills<input name="skills" placeholder="e.g. Python, FastAPI, React, SQL"></label>
                 <label>Preferred locations<input name="location" maxlength="100" placeholder="e.g. Bengaluru, Remote"></label>
+                <label>Lever boards<input name="lever_boards" placeholder="Employer names, comma separated"></label>
+                <label>Ashby boards<input name="ashby_boards" placeholder="Employer names, comma separated"></label>
                 <label>Greenhouse boards<input name="boards" placeholder="e.g. cloudflare, stripe"></label>
               </div>
               <label>Career site URLs (optional, one per line)<textarea name="career_sites" rows="2" placeholder="https://example.com/careers"></textarea></label>
 
               <label class="check-row"><input type="checkbox" name="forums_enabled" checked> <span>Crawl daily job forums (Remotive, Himalayas, RemoteOK, HN, WWR, Arbeitnow, Jobicy)</span></label>
+              <label class="check-row"><input type="checkbox" name="himalayas_enabled" checked> <span>Use Himalayas API for India-eligible entry-level and internship roles (Himalayas attribution/link retained)</span></label>
+              <label class="check-row"><input type="checkbox" disabled> <span>FresherFlow directory (paused: reuse terms not verified)</span></label>
+              <label class="check-row"><input type="checkbox" disabled> <span>YellowFoxH4XOR snapshot (paused: reuse terms not verified; latest snapshot was incomplete)</span></label>
+              <label>Retain inactive feed listings (days, 0 keeps all)<input type="number" name="retention_days" min="0" max="730"></label>
+              <fieldset><legend>Source settings</legend><div id="sourceSettings" class="two-col-fields"></div></fieldset>
+              <label><input type="checkbox" name="telegram_matches"> Send newly verified matches to my linked Telegram chat</label>
+              <div id="feedHealth" class="feed-health" aria-live="polite"></div>
               <label class="check-row"><input type="checkbox" name="auto_submit"> <span>Auto-submit matching Greenhouse forms with saved answers</span></label>
 
               <div class="divider"></div>
               <h3 class="section-mini-title">Auto-Email Applications (Future Prospects)</h3>
               <label class="check-row"><input type="checkbox" name="auto_email_apply"> <span>Automatically email my stored resume &amp; tailored pitch when a matching job has a hiring email</span></label>
 
+              <label>Automatic email recipient<input type="email" name="email_recipient" placeholder="Hiring contact you approve"></label>
               <div class="smtp-box">
                 <div class="smtp-head">
                   <span>Sender SMTP (for applying as yourself)</span>

@@ -6,7 +6,8 @@ import ipaddress
 import logging
 import math
 import re
-from urllib.parse import urlsplit
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
 import requests
@@ -69,7 +70,7 @@ JOB_FORUMS = (
     JobForum("Arbeitnow", "https://www.arbeitnow.com/api/job-board-api", "json_arbeitnow"),
     JobForum("RemoteOK", "https://remoteok.com/api", "json_remoteok"),
     JobForum("Jobicy", "https://jobicy.com/api/v2/remote-jobs?count=50", "json_jobicy"),
-    JobForum("Himalayas", "https://himalayas.app/jobs/api?limit=50", "json_himalayas"),
+    JobForum("Himalayas", "https://himalayas.app/jobs/api/search", "json_himalayas"),
     JobForum("Working Nomads", "https://www.workingnomads.com/api/exposed_jobs/", "json_wn"),
     JobForum("We Work Remotely", "https://weworkremotely.com/remote-jobs.rss", "rss_wwr"),
     JobForum("Hacker News Jobs", "https://hacker-news.firebaseio.com/v0/jobstories.json", "json_hn"),
@@ -131,6 +132,31 @@ def normalize_gh_url(url: str) -> str:
         return url.strip()
     board, job_id = match.groups()
     return f"https://job-boards.greenhouse.io/{board}/jobs/{job_id}"
+
+
+def canonical_job_url(url: str) -> str:
+    """Normalize tracking-only URL differences without collapsing distinct jobs."""
+    try:
+        url = normalize_gh_url(url.strip())
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            return ""
+        tracking = {"ref", "source", "gh_src"}
+        query = [
+            (key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if not key.casefold().startswith("utm_") and key.casefold() not in tracking
+        ]
+        path = parsed.path.rstrip("/") or "/"
+        host = parsed.hostname.lower()
+        if parsed.username or parsed.password:
+            return ""
+        if parsed.port not in (443, None):
+            host += f":{parsed.port}"
+        if not query and path.casefold() in {"/", "/jobs", "/careers", "/apply", "/openings"}:
+            return ""
+        return urlunsplit(("https", host, path, urlencode(sorted(query)), ""))
+    except ValueError:
+        return ""
 
 
 def parse_gh_parts(url: str) -> tuple[str, str] | None:
@@ -515,8 +541,22 @@ def _parse_forum_payload(forum: JobForum, res: requests.Response) -> list[dict]:
             })
     elif forum.kind == "json_himalayas":
         for j in data.get("jobs", []):
+            seniority = j.get("seniority") or []
+            employment_type = (j.get("employmentType") or "").casefold()
+            restrictions = j.get("locationRestrictions") or []
+            india_eligible = not restrictions or any(
+                str(country).strip().casefold() in {"india", "in"}
+                for country in restrictions
+            )
+            early_career = any(str(level).strip().casefold() == "entry-level" for level in seniority)
+            internship = employment_type in {"intern", "internship"}
+            if not india_eligible or not (early_career or internship):
+                continue
+            expiry = j.get("expiryDate")
+            if isinstance(expiry, (int, float)) and expiry <= time.time():
+                continue
             cats = " ".join(j.get("categories") or [])
-            locs = ", ".join(j.get("locationRestrictions") or []) or "Remote"
+            locs = ", ".join(restrictions) or "Worldwide"
             desc = _clean_html(j.get("description") or j.get("excerpt") or "")
             items.append({
                 "forum": forum.name,
@@ -524,9 +564,12 @@ def _parse_forum_payload(forum: JobForum, res: requests.Response) -> list[dict]:
                 "company": j.get("companyName") or "",
                 "location": locs,
                 "url": j.get("applicationLink") or j.get("guid") or "",
+                "source_job_id": j.get("guid") or "",
+                "source_updated_at": j.get("pubDate"),
+                "source_expiry_at": expiry,
                 "tags": cats,
                 "description": desc,
-                "contact_email": extract_hiring_email(desc),
+                "contact_email": "",
             })
     elif forum.kind == "json_wn":
         for j in data if isinstance(data, list) else []:
@@ -584,12 +627,83 @@ def _score_forum_item(item: dict, target_role: str, skill_tokens: list[str], res
     return score
 
 
-def _fetch_single_forum(forum: JobForum) -> tuple[JobForum, list[dict] | None, str | None]:
+class FeedRows(list):
+    snapshot_at = None
+
+
+def _fetch_single_forum(
+    forum: JobForum,
+    target_role: str = "",
+    skills: str = "",
+) -> tuple[JobForum, list[dict] | None, str | None]:
     try:
+        if forum.kind == "json_himalayas":
+            query = target_role.split(",")[0].strip() or ", ".join(_split_clauses(skills)[:3])
+            jobs = []
+            seen_page_ids = set()
+            for page_number in range(1, 4):
+                params = {
+                    "country": "IN",
+                    "seniority": "Entry-level",
+                    "employment_type": "Full Time,Intern",
+                    "sort": "recent",
+                    "page": page_number,
+                }
+                if query:
+                    params["q"] = query
+                response = None
+                for attempt in range(2):
+                    try:
+                        response = requests.get(
+                            forum.url,
+                            params=params,
+                            headers={"User-Agent": USER_AGENT},
+                            timeout=15,
+                        )
+                        status_code = getattr(response, "status_code", 200)
+                        if isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
+                            if attempt == 0:
+                                try:
+                                    delay = max(0.0, float(response.headers.get("Retry-After", "0.25")))
+                                except (TypeError, ValueError):
+                                    delay = 0.25
+                                if delay > 2:
+                                    return forum, None, forum.name
+                                time.sleep(delay)
+                                continue
+                        response.raise_for_status()
+                        break
+                    except requests.RequestException:
+                        if attempt == 1:
+                            raise
+                        time.sleep(0.25)
+                if response is None:
+                    raise requests.RequestException("Himalayas API did not return a response.")
+                payload = response.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+                    raise ValueError("Himalayas API response did not contain a jobs list.")
+                page = _parse_forum_payload(forum, response)
+                ids = {r.get("guid") or r.get("applicationLink") for r in payload["jobs"] if isinstance(r, dict)}
+                if not ids - seen_page_ids:
+                    break
+                seen_page_ids.update(ids)
+                jobs.extend(page)
+                if not payload["jobs"]:
+                    break
+            return forum, jobs, None
         res = requests.get(forum.url, headers={"User-Agent": USER_AGENT}, timeout=10)
         res.raise_for_status()
-        return forum, _parse_forum_payload(forum, res), None
-    except (requests.RequestException, ValueError, ET.ParseError) as exc:
+        rows = FeedRows(_parse_forum_payload(forum, res))
+        # Last-Modified refers to the source snapshot, unlike the HTTP Date header.
+        modified = res.headers.get("Last-Modified")
+        if isinstance(modified, str):
+            from email.utils import parsedate_to_datetime
+            try:
+                rows.snapshot_at = parsedate_to_datetime(modified).isoformat()
+            except (ValueError, TypeError, OverflowError):
+                pass
+        return forum, rows, None
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as exc:
         LOG.info("Job forum unavailable (%s): %s", forum.name, exc)
         return forum, None, forum.name
 
@@ -617,27 +731,51 @@ def fetch_daily_forum_jobs(
     seen_keys: set[tuple[str, str]] = set()
     forums_checked = 0
 
+    forums = [
+        forum for forum in JOB_FORUMS
+        if forum.name not in prefs.get("disabled_sources", []) and (not prefs.get("only_source") or forum.name == prefs["only_source"])
+        and (forum.kind != "json_himalayas" or prefs.get("himalayas_enabled", True))
+    ]
     with ThreadPoolExecutor(max_workers=6) as pool:
-        forum_results = list(pool.map(_fetch_single_forum, JOB_FORUMS))
+        forum_results = list(pool.map(
+            lambda forum: _fetch_single_forum(forum, target_role, skills),
+            forums,
+        ))
 
+    source_results = []
     for forum, parsed, err_name in forum_results:
         if err_name or parsed is None:
             unavailable.append(err_name or forum.name)
+            source_results.append({
+                "source": forum.name,
+                "status": "error",
+                "records_seen": 0,
+                "error": "Source request or response parsing failed.",
+            })
             continue
         forums_checked += 1
+        source_results.append({
+            "source": forum.name,
+            "status": "success",
+            "records_seen": len(parsed),
+            "snapshot_at": getattr(parsed, "snapshot_at", None),
+            "error": "",
+        })
         for item in parsed:
             url = (item.get("url") or "").strip()
             if not valid_https_url(url):
                 continue
-            openings[url] = dict(posting=normalize_gh_url(url), role=item["title"], company=item["company"],
+            openings[url] = dict(forum=forum.name, posting=normalize_gh_url(url), role=item["title"], company=item["company"],
                                  location=item["location"], skills=item["tags"], source=url,
                                  excerpt=item["description"][:500], deadline="",
                                  contact_email=item.get("contact_email", ""))
+            if item.get("source_updated_at"):
+                openings[url]["source_updated_at"] = item["source_updated_at"]
             if not role_matches(target_role, item["title"], f"{item['tags']} {item['description']}", skills=skills):
                 continue
             if not location_matches(target_location, item["location"]):
                 continue
-            dedup_key = (item["company"].casefold().strip(), item["title"].casefold().strip())
+            dedup_key = (forum.name, item.get("source_job_id") or canonical_job_url(url) or (url, item["company"], item["title"]))
             if dedup_key in seen_keys:
                 continue
             seen_keys.add(dedup_key)
@@ -648,13 +786,20 @@ def fetch_daily_forum_jobs(
 
     def resolve_item(item: dict) -> dict:
         forum_url = item["url"]
-        direct_url = resolve_direct_posting(forum_url) if resolve_links else forum_url
+        direct_url = (
+            forum_url
+            if item["forum"] == "Himalayas" or not resolve_links
+            else resolve_direct_posting(forum_url)
+        )
         posting = direct_url if valid_https_url(direct_url) else forum_url
         openings[forum_url]["posting"] = normalize_gh_url(posting)
         gh = parse_gh_parts(posting)
         return {
             "forum": item["forum"],
-            "forum_url": forum_url,
+            "forum_url": item.get("source_job_id") if item["forum"] == "Himalayas" and valid_https_url(item.get("source_job_id", "")) else forum_url,
+            "source_job_id": item.get("source_job_id", ""),
+            "source_updated_at": item.get("source_updated_at"),
+            "source_expiry_at": item.get("source_expiry_at"),
             "excerpt": item["description"][:600],
             "posting": posting,
             "board": gh[0] if gh else "",
@@ -680,4 +825,5 @@ def fetch_daily_forum_jobs(
         "openings": list({o["posting"]: o for o in openings.values()}.values()),
         "forums_checked": forums_checked,
         "unavailable": unavailable,
+        "sources": source_results,
     }

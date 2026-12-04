@@ -151,7 +151,9 @@ def _search_linkedin_via_gemini_grounding(company: str, role: str, gemini_api_ke
                 continue
             category = "HR / Recruiter" if HR_KEYWORDS_RE.search(f"{role_title} {title_raw}") else "Senior / Team"
             match = LINKEDIN_PROFILE_RE.match(resolved)
-            li_url = f"https://www.linkedin.com/in/{match.group(1)}/" if match else _linkedin_person_search_url(name, company)
+            if not match or company.casefold() not in title_raw.casefold():
+                continue
+            li_url = f"https://www.linkedin.com/in/{match.group(1)}/"
             key = name.casefold()
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -160,41 +162,7 @@ def _search_linkedin_via_gemini_grounding(company: str, role: str, gemini_api_ke
                     "title": role_title or category,
                     "category": category,
                     "linkedin_url": li_url,
-                    "snippet": f"Found via Google Search at {company}",
-                })
-    except Exception:
-        pass
-
-    # 2. Parse grounded JSON response for structured names/titles/URLs
-    try:
-        raw = (res.text or "").strip()
-        if raw.startswith("```"):
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw)
-        items = json.loads(raw)
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                name = (item.get("name") or "").strip()[:80]
-                if not name:
-                    continue
-                key = name.casefold()
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                role_title = (item.get("title") or "").strip()[:120]
-                raw_url = (item.get("linkedin_url") or "").strip()
-                match = LINKEDIN_PROFILE_RE.match(raw_url)
-                li_url = f"https://www.linkedin.com/in/{match.group(1)}/" if match else _linkedin_person_search_url(name, company)
-                cat_raw = (item.get("category") or "").strip()
-                category = "HR / Recruiter" if ("hr" in cat_raw.lower() or HR_KEYWORDS_RE.search(role_title)) else "Senior / Team"
-                contacts.append({
-                    "name": name,
-                    "title": role_title or category,
-                    "category": category,
-                    "linkedin_url": li_url,
-                    "snippet": f"Google Search result for {company}",
+                    "snippet": title_raw[:200],
                 })
     except Exception:
         pass
@@ -270,6 +238,8 @@ def _search_github_company_people(company: str, role: str = "", limit: int = 5) 
                 if not isinstance(item, dict) or not item.get("url"):
                     return None
                 try:
+                    if not re.fullmatch(r"https://api\.github\.com/users/[\w-]+", item["url"]):
+                        return None
                     u = requests.get(item["url"], headers=headers, timeout=5)
                     data = u.json() if u.ok else None
                     return data if isinstance(data, dict) else None
@@ -291,9 +261,10 @@ def _search_github_company_people(company: str, role: str = "", limit: int = 5) 
                 blog = (prof.get("blog") or "").strip()
                 li_match = LINKEDIN_PROFILE_RE.search(f"{blog} {bio}")
                 li_url = f"https://www.linkedin.com/in/{li_match.group(1)}/" if li_match else _linkedin_person_search_url(name, clean_comp)
-                title = (bio.splitlines()[0][:100] if bio else f"Engineer @ {prof_company or clean_comp}")
+                title = (bio.splitlines()[0][:100] if bio else prof_company)
                 category = "HR / Recruiter" if HR_KEYWORDS_RE.search(title) else "Senior / Team"
                 candidates.append({
+                    "public_profile": prof.get("html_url") or "",
                     "name": name[:80],
                     "title": title,
                     "category": category,
@@ -363,51 +334,18 @@ def draft_referral_messages(
     recipient_role = ""
     is_hr = False
     if contact:
-        recipient_first = (contact.get("name") or "").split()[0]
+        recipient_first = next(iter((contact.get("name") or "").split()), "")
         recipient_role = contact.get("title") or ""
         is_hr = "hr" in (contact.get("category") or "").lower() or bool(HR_KEYWORDS_RE.search(recipient_role))
 
     greeting = f"Hi {recipient_first}," if recipient_first and recipient_first.lower() not in ("team", "linkedin") else "Hi there,"
-    api_key = (gemini_api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
-
-    if api_key and (cand["resume_excerpt"] or cand["skills"]):
-        try:
-            from google import genai
-            client = genai.Client(api_key=api_key)
-            prompt = f"""Write two concise, natural, high-response LinkedIn outreach messages asking for a referral or quick chat.
-Target Job: {role} at {company}
-Posting URL: {posting or 'Not provided'}
-Recipient: {contact.get('name', 'Team member') if contact else 'HR / Senior Engineer'} ({recipient_role or ('Recruiter' if is_hr else 'Senior Engineer/Manager')})
-Candidate Name: {cand['name']}
-Candidate Top Skills: {cand['skills'] or 'See resume'}
-Candidate Highlight: {cand['highlight'] or cand['resume_excerpt'][:400]}
-Candidate Portfolio/LinkedIn: {cand['linkedin'] or cand['website']}
-
-Return strict JSON:
-{{
-  "dm_message": "Clean 70-110 word message. Friendly, direct, mentions relevant experience, includes posting link if provided, asks if they'd be open to referring or pointing to the right person. No fluff.",
-  "connection_note": "Strictly under 285 characters for a LinkedIn connection invite."
-}}"""
-            response = client.models.generate_content(model="gemini-2.5-flash", contents=[prompt])
-            raw = (response.text or "").strip()
-            if raw.startswith("```"):
-                raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                raw = re.sub(r"\s*```$", "", raw)
-            parsed_json = json.loads(raw)
-            dm = (parsed_json.get("dm_message") or "").strip()
-            note = (parsed_json.get("connection_note") or "").strip()
-            if dm and note:
-                return {"dm_message": dm, "connection_note": note[:295]}
-        except Exception:
-            pass
-
-    skill_line = f" with hands-on experience in {cand['skills']}" if cand["skills"] else ""
+    skill_line = f" My listed skills include {cand['skills']}." if cand["skills"] else ""
     link_line = f"\nRole link: {posting}" if posting else ""
     portfolio_line = f"\nProfile: {cand['linkedin'] or cand['website']}" if (cand["linkedin"] or cand["website"]) else ""
     if is_hr:
-        ask = f"I recently came across the {role} opening at {company} and believe my background{skill_line} aligns well. Could you share if the role is still actively interviewing, or point me toward the right hiring contact?"
+        ask = f"I recently came across the {role} opening at {company}.{skill_line} Could you share if the role is still actively interviewing, or point me toward the right hiring contact?"
     else:
-        ask = f"I saw the {role} opening at {company} and my background{skill_line} is a strong match. If you're open to it, I'd really appreciate a quick referral or any advice on the team."
+        ask = f"I saw the {role} opening at {company}.{skill_line} If you're open to it, I'd really appreciate a quick referral or any advice on the team."
 
     dm_message = (
         f"{greeting}\n\n"
@@ -472,6 +410,20 @@ def find_company_referrals(
         seen_keys.add(name_key)
         merged.append(person)
 
+    for person in merged:
+        evidence = " ".join(filter(None, [person.get("title"), person.get("snippet")]))
+        location = job.get("location", "")
+        if re.search(r"hiring manager|hiring for (?:my|our) team", evidence, re.I) and company.casefold() in evidence.casefold():
+            priority, reason = 0, "Public evidence identifies a hiring-team contact"
+        elif location and location.casefold() in evidence.casefold() and re.search("engineer", evidence, re.I):
+            priority, reason = 1, "Engineering role and posting location appear in public evidence"
+        elif HR_KEYWORDS_RE.search(evidence):
+            priority, reason = 2, "Recruiting role in public profile"
+        else:
+            priority, reason = 3, "Possible team contact"
+        person.update(priority=priority, relevance=reason, evidence=evidence[:350],
+                      confidence="Medium" if priority < 3 and person.get("snippet") else "Low")
+    merged.sort(key=lambda person: person["priority"])
     top_contact = merged[0] if merged else None
     drafts = draft_referral_messages(job, profile, posting, top_contact, parsed_resume, gemini_api_key)
     return {

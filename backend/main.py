@@ -53,7 +53,7 @@ from processor import (
 )
 from search import search_reels
 from jobs import clean_job, job_for_reel
-from applications import GH, router as applications_router, start_worker, prepare
+from applications import GH, router as applications_router, start_worker, discover
 
 # Initialize database schema / connect to Prisma
 init_db()
@@ -62,6 +62,7 @@ app = FastAPI(title="InstaClip - AI Reel Knowledge Base", version="1.0.0")
 
 from collector import (
     HTTPS_URL,
+    capture_lead,
     register_telegram_webhook,
     router as collector_router,
     safe_link,
@@ -300,12 +301,18 @@ def index_shared_content(
     lead = None
     if success:
         try:
-            prepare(user_id)
+            discover(user_id)
         except Exception:
             pass
         leads = read_workspace(user_id)[1].get("leads", {})
         lead = next((v for v in leads.values() if reel_id in (v.get("sources") or {})), None)
 
+    capture_only = False
+    if not notify_chat_id and (lead or not success or kind == "job_share"):
+        key = capture_lead(user_id, "manual", reel_id, safe_link(raw_url), raw_text or raw_title or raw_url)
+        lead = read_workspace(user_id)[1]["leads"][key]
+        capture_only = not success
+        success = True
     if notify_chat_id:
         if not success:
             send_telegram_message(notify_chat_id, "Could not index that link. Please check the URL or try sharing again.")
@@ -318,7 +325,7 @@ def index_shared_content(
         else:
             send_telegram_message(notify_chat_id, f"Saved & indexed into your InstaClip library ({reel_id}).")
 
-    return {"status": "success" if success else "error", "reel_id": reel_id, "kind": kind, "job_discovered": bool(lead)}
+    return {"status": "success" if success else "error", "reel_id": reel_id, "kind": kind, "job_discovered": bool(lead), "capture_only": capture_only}
 
 
 set_share_processor(index_shared_content)
@@ -447,7 +454,7 @@ def process_and_save_reel(user_id: int, reel_info: dict, gemini_key: Optional[st
             )
             if saved:
                 try:
-                    prepare(user_id)
+                    discover(user_id)
                 except Exception:
                     pass
             return saved
@@ -502,9 +509,10 @@ def index_manual(req: ManualIndexReq, user: dict = Depends(get_current_user)):
     )
 
     if not success:
-        raise HTTPException(status_code=500, detail="Failed to process and index the Reel.")
+        key = capture_lead(user["id"], "manual", shortcode, safe_link(req.reel_url), "Reel details unavailable")
+        return {"status": "success", "lead_id": key, "message": "Saved the link for review in Job applications."}
     try:
-        prepare(user["id"])
+        discover(user["id"])
     except Exception:
         pass
 
@@ -522,6 +530,7 @@ def index_shared(req: SharedIndexReq, user: dict = Depends(get_current_user)):
     return {
         **result,
         "message": (
+            "Saved the link for review in Job applications." if result.get("capture_only") else
             f"Indexed {result['reel_id']} and queued job lead."
             if result.get("job_discovered")
             else f"Indexed {result['reel_id']} successfully."

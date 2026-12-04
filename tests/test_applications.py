@@ -73,6 +73,11 @@ class ApplicationTests(unittest.TestCase):
             jobs.tick(self.user, now, None, task="morning")
             send.assert_called_once()
 
+    def approve(self, key):
+        store.modify(self.uid, lambda s: s.setdefault("profile", {}).update(Resume="Verified applicant resume"))
+        state = store.read(self.uid)[1]
+        jobs.edit(key, jobs.Edit(action="review", review_version=jobs.review_version(state, state["leads"][key]), label="Eligible", value="Reviewed posting and candidate evidence."), self.user)
+
     def test_board_import_profile_and_single_submission(self):
         jobs.save_profile(jobs.ApplicantSettings(profile={"First Name": "Asha"}, boards=["acme"],
                           role="designer", location="remote", submit=True), self.user)
@@ -86,6 +91,7 @@ class ApplicationTests(unittest.TestCase):
         key = "gh-acme-991"
         question = {"label": "Given name", "name": "first_name", "required": True}
         store.modify(self.uid, lambda s: s["leads"][key].update(questions=[question]))
+        self.approve(key)
         def submit(lead, profile, claim):
             self.assertEqual(automation.form_answer(question, lead, profile), "Asha")
             self.assertTrue(claim())
@@ -105,6 +111,8 @@ class ApplicationTests(unittest.TestCase):
         def setup(s):
             s.update(enabled=True, automation={"boards":["acme"], "role":"designer", "submit":True})
             s["leads"][key].update(board="acme", board_open=True, board_job={"role":"Designer"},
+                                   verification={"status":"Open", "official_application_url":self.post,
+                                                 "requisition_id":"123"},
                                    questions=[{"label":"Email", "required":True}])
         store.modify(self.uid, setup)
         def uncertain(lead, profile, claim):
@@ -114,10 +122,97 @@ class ApplicationTests(unittest.TestCase):
             automation.apply_matches(self.uid, jobs.today())
             send.assert_not_called()
             store.modify(self.uid, lambda s: s.update(profile={"Email":"me@example.org"}))
+            self.approve(key)
             automation.apply_matches(self.uid, jobs.today())
             automation.apply_matches(self.uid, jobs.today())
             send.assert_called_once()
         self.assertEqual(store.read(self.uid)[1]["leads"][key]["status"], "Check confirmation")
+
+    def test_auto_submit_requires_current_open_verification(self):
+        key = self.key
+        store.modify(self.uid, lambda s: s.update(
+            enabled=True,
+            automation={"boards":["acme"], "role":"designer", "submit":True},
+        ))
+        store.modify(self.uid, lambda s: s["leads"][key].update(
+            board="acme", board_open=True, board_job={"role":"Designer"},
+            questions=[{"label":"Email", "required":True}],
+        ))
+        with patch.object(automation, "submit_form") as send:
+            automation.apply_matches(self.uid, jobs.today())
+            send.assert_not_called()
+            store.modify(self.uid, lambda s: s["leads"][key].update(
+                verification={"status":"Open", "official_application_url":self.post},
+            ))
+            store.modify(self.uid, lambda s: s.update(profile={"Email":"Unknown"}))
+            automation.apply_matches(self.uid, jobs.today())
+            send.assert_not_called()
+        state = store.read(self.uid)[1]
+        self.assertFalse(automation.eligible(state, state["leads"][key]))
+        self.approve(key)
+        state = store.read(self.uid)[1]
+        self.assertTrue(automation.eligible(state, state["leads"][key]))
+        self.assertEqual(automation.form_answer(state["leads"][key]["questions"][0], state["leads"][key], state["profile"]), "")
+        store.modify(self.uid, lambda s: s["leads"][key].update(
+            verification={"status":"Closed", "official_application_url":self.post},
+        ))
+        state = store.read(self.uid)[1]
+        self.assertFalse(automation.eligible(state, state["leads"][key]))
+
+    def test_feed_sources_merge_by_listing_url_not_ambiguous_role(self):
+        posting = self.post + "?utm_source=directory"
+        report = {
+            "jobs": [{
+                "forum": "Himalayas",
+                "forum_url": "https://himalayas.app/companies/acme/jobs/engineer",
+                "posting": posting,
+                "source_job_id": "himalayas-job-123",
+                "source_updated_at": 1790000000,
+                "job": {"company":"Acme", "role":"Software Engineer", "location":"India"},
+                "board": "", "board_id": "", "contact_email":"",
+            }],
+            "openings": [],
+            "forums_checked": 1,
+            "unavailable": [],
+            "sources": [{"source":"Himalayas", "status":"success", "records_seen":1, "error":""}],
+        }
+        with patch.object(jobs, "fetch_daily_forum_jobs", return_value=report):
+            self.assertEqual(jobs.import_forum_jobs(self.uid)["added"], 0)
+            leads = store.read(self.uid)[1]["leads"]
+            original = next(lead for lead in leads.values() if lead["posting"] == self.post)
+            self.assertEqual(len(original["source_records"]), 3)
+            self.assertEqual(original["verification"]["status"], "Unverified")
+            health = store.read(self.uid)[1]["feed_health"]["Himalayas"]
+            self.assertEqual(health["last_success_at"], health["last_attempt_at"])
+            self.assertEqual(health["duplicates"], 1)
+            jobs.import_forum_jobs(self.uid)
+            original = store.read(self.uid)[1]["leads"][original["id"]]
+            self.assertEqual(len(original["source_records"]), 3)
+
+            other_report = dict(report, jobs=[{
+                **report["jobs"][0],
+                "posting": "https://jobs.example/acme/software-engineer-2",
+                "source_job_id": "himalayas-job-456",
+            }])
+            with patch.object(jobs, "fetch_daily_forum_jobs", return_value=other_report):
+                result = jobs.import_forum_jobs(self.uid)
+            self.assertEqual(result["added"], 1)
+            last_success = store.read(self.uid)[1]["feed_health"]["Himalayas"]["last_success_at"]
+
+            failed_report = dict(
+                report,
+                jobs=[],
+                unavailable=["Himalayas"],
+                forums_checked=0,
+                sources=[{"source":"Himalayas", "status":"error", "records_seen":0, "error":"Source request or response parsing failed."}],
+            )
+            with patch.object(jobs, "fetch_daily_forum_jobs", return_value=failed_report):
+                jobs.import_forum_jobs(self.uid)
+            state = store.read(self.uid)[1]
+            self.assertEqual(state["leads"][original["id"]]["status"], "Open")
+            self.assertEqual(state["leads"][original["id"]]["verification"]["status"], "Unverified")
+            self.assertEqual(state["feed_health"]["Himalayas"]["status"], "error")
+            self.assertEqual(state["feed_health"]["Himalayas"]["last_success_at"], last_success)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -318,6 +413,8 @@ class ApplicationTests(unittest.TestCase):
             report = jobs.refresh_boards(self.user)
             self.assertEqual(report["forum_added"], 2)
             self.assertEqual(report["forums_checked"], 2)
+            lead = next(v for v in store.read(self.uid)[1]["leads"].values() if v.get("forum") == "Remotive")
+            self.approve(lead["id"])
             automation.apply_matches(self.uid, jobs.today())
             send.assert_called_once()
 

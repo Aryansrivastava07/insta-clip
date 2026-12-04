@@ -149,6 +149,7 @@ async function loadApplications() {
     document.getElementById("publishSheet").classList.toggle("hidden", !state.sheet);
 
     populateAutomationForm(state);
+    renderFeedHealth(state.feed_health);
     renderResumeVault(state);
     renderApplicationList();
     openLinkedApplication();
@@ -175,10 +176,51 @@ function populateAutomationForm(state) {
   const prefs = state.automation || {};
   applicantForm.elements.career_sites.value = (prefs.career_sites || []).join("\n");
   applicantForm.elements.boards.value = (prefs.boards || []).join(", ");
+  for (const field of ["lever_boards", "ashby_boards"]) applicantForm.elements[field].value = (prefs[field] || []).join(", ");
+  applicantForm.elements.telegram_matches.checked = !!prefs.telegram_matches;
+  applicantForm.elements.retention_days.value = prefs.retention_days || 0;
+  applicantForm.elements.email_recipient.value = prefs.email_recipient || "";
+  const sources = document.getElementById("sourceSettings");
+  sources.replaceChildren();
+  const boards = [["Greenhouse", "boards"], ["Lever", "lever_boards"], ["Ashby", "ashby_boards"]]
+    .flatMap(([provider, field]) => (prefs[field] || []).map(board => provider + "/" + board));
+  for (const name of [...new Set([...state.feed_names, ...boards, ...Object.keys(state.feed_health || {})])]) {
+    const row = document.createElement("div");
+    const label = document.createElement("label");
+    if (state.feed_names.includes(name)) {
+      const toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.name = "feed";
+      toggle.value = name;
+      toggle.checked = !(prefs.disabled_sources || []).includes(name);
+      label.append(toggle);
+    }
+    label.append(name);
+    row.append(label);
+    for (const [action, title] of [["sync", "Sync now"], ["clear", "Clear cached jobs"]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-secondary btn-sm";
+      button.textContent = title;
+      button.onclick = async () => {
+        if (action === "clear" && !confirm("Clear cached jobs from " + name + "? Application history is retained.")) return;
+        button.disabled = true;
+        try {
+          const response = await jobApi("/sources/" + action, {method: "POST", body: JSON.stringify({source: name})});
+          const result = await response.json();
+          showToast(result.unavailable?.length ? "Source unavailable. See feed health." : title + " completed.");
+          await loadApplications();
+        } catch (err) { showToast(err.message); } finally { button.disabled = false; }
+      };
+      row.append(button);
+    }
+    sources.append(row);
+  }
   applicantForm.elements.role.value = prefs.role || "";
   applicantForm.elements.skills.value = prefs.skills || "";
   applicantForm.elements.location.value = prefs.location || "";
   applicantForm.elements.forums_enabled.checked = prefs.forums_enabled !== false;
+  applicantForm.elements.himalayas_enabled.checked = prefs.himalayas_enabled !== false;
   applicantForm.elements.auto_submit.checked = !!prefs.submit;
   applicantForm.elements.auto_email_apply.checked = !!prefs.auto_email_apply;
 
@@ -190,12 +232,59 @@ function populateAutomationForm(state) {
   applicantForm.elements.smtp_password.placeholder = smtp.has_password ? "Saved (enter to replace)" : "Gmail App Password";
 }
 
+function renderFeedHealth(sources) {
+  const container = document.getElementById("feedHealth");
+  container.replaceChildren();
+  const entries = Object.entries(sources || {}).sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) {
+    container.textContent = "Feed health appears here after the first job sync.";
+    return;
+  }
+  for (const [name, source] of entries) {
+    const row = document.createElement("div");
+    row.className = "feed-health-row";
+    const title = document.createElement("strong");
+    title.textContent = name;
+    const detail = document.createElement("span");
+    const successfulAt = source.last_success_at
+      ? istTime.format(new Date(source.last_success_at)) + " IST"
+      : "Never successful";
+    const snapshotAge = source.snapshot_at ? Math.max(0, Math.floor((Date.now() - Date.parse(source.snapshot_at)) / 3600000)) : null;
+    detail.textContent = `${source.status}${snapshotAge === null ? "" : " (snapshot " + snapshotAge + "h old)"} · last success ${successfulAt} · ${source.new_records || 0} new · ${source.duplicates || 0} duplicates`;
+    row.append(title, detail);
+    if (source.error) {
+      const error = document.createElement("span");
+      error.className = "help-text";
+      error.textContent = source.error;
+      row.append(error);
+    }
+    container.append(row);
+  }
+}
+
 function renderResumeVault(state) {
   const badge = document.getElementById("resumeFileBadge");
   const dlBtn = document.getElementById("resumeDownloadBtn");
   const delBtn = document.getElementById("resumeDeleteBtn");
   const summaryBox = document.getElementById("parsedResumeSummary");
 
+  const versions = document.getElementById("resumeVersions");
+  versions.replaceChildren();
+  if (Object.keys(state.resume_versions || {}).length > 1) {
+    const label = document.createElement("label");
+    label.textContent = "Active résumé version";
+    const select = document.createElement("select");
+    for (const [key, name] of Object.entries(state.resume_versions)) select.add(new Option(name + " · " + key.slice(0, 8), key));
+    select.value = state.resume_version;
+    select.onchange = async () => {
+      try {
+        await jobApi("/resume/versions/" + select.value, {method: "POST"});
+        await loadApplications();
+      } catch (err) { showToast(err.message); }
+    };
+    label.append(select);
+    versions.append(label);
+  }
   const rf = state.resume_file;
   const parsed = state.parsed_resume || {};
 
@@ -209,7 +298,7 @@ function renderResumeVault(state) {
     badge.className = "status-pill status-disconnected";
     badge.textContent = state.profile?.Resume ? "Text saved" : "No file";
     dlBtn.classList.add("hidden");
-    delBtn.classList.add("hidden");
+    delBtn.classList.toggle("hidden", !state.profile?.Resume && !Object.keys(state.resume_versions || {}).length);
   }
 
   if (parsed && (parsed.name || parsed.skills?.length || parsed.summary)) {
@@ -302,11 +391,11 @@ async function downloadStoredResume() {
 }
 
 async function deleteStoredResume() {
-  if (!confirm("Remove the stored resume file from your workspace?")) return;
+  if (!confirm("Delete all stored résumé versions, files and résumé text from this workspace?")) return;
   try {
     await jobApi("/resume", {method: "DELETE"});
     await loadApplications();
-    showToast("Stored resume file removed.");
+    showToast("Saved résumés deleted.");
   } catch (err) {
     showToast(err.message);
   }
@@ -326,11 +415,33 @@ function applyGmailPreset() {
 function renderApplicationList() {
   if (!queueState) return;
   const terms = leadQuery.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const filter = document.getElementById("jobFilter").value;
+  const facetValues = {
+    jobSource: lead => (lead.source_records || []).map(r => r.source),
+    jobLocation: lead => [lead.job?.location],
+    jobExperience: lead => [lead.job?.experience || lead.job?.employment_type]
+  };
+  for (const [id, values] of Object.entries(facetValues)) {
+    const select = document.getElementById(id);
+    const previous = select.value;
+    const options = [...new Set(queueState.leads.flatMap(values).filter(Boolean))].sort();
+    select.replaceChildren(new Option("All", ""), ...options.map(v => new Option(v, v)));
+    select.value = options.includes(previous) ? previous : "";
+    select.onchange = renderApplicationList;
+  }
   const matches = (queueState.leads || []).filter(lead => {
-    const text = [...Object.values(lead.job || {}), lead.excerpt || "", lead.contact_email || ""].join(" ").toLowerCase();
+    const text = [...Object.values(lead.job || {}), lead.excerpt || "", lead.contact_email || "", ...(lead.source_records || []).map(r => r.source)].join(" ").toLowerCase();
+    if (Object.entries(facetValues).some(([id, values]) => {
+      const selected = document.getElementById(id).value;
+      return selected && !values(lead).includes(selected);
+    })) return false;
+    if (filter === "Verified open" && lead.verification?.status !== "Open") return false;
+    if (filter === "New this week" && !(Date.parse(lead.first_seen_at) >= Date.now() - 7 * 86400000)) return false;
+    if (["Eligible", "Ineligible", "Unknown"].includes(filter) && lead.eligibility?.status !== filter) return false;
     return (!leadStatus.value || lead.status === leadStatus.value) && terms.every(term => text.includes(term));
   });
-  matches.sort((a, b) => (a.match_rank || Infinity) - (b.match_rank || Infinity));
+  const eligibilityOrder = {Eligible: 0, Unknown: 1, Ineligible: 2};
+  matches.sort((a, b) => (eligibilityOrder[a.eligibility?.status] ?? 1) - (eligibilityOrder[b.eligibility?.status] ?? 1) || (a.match_rank || Infinity) - (b.match_rank || Infinity));
 
   if (!matches.length) {
     appList.innerHTML = `<div class="empty-state" style="margin:0;padding:28px 16px;">
@@ -373,6 +484,7 @@ function renderJobRow(lead) {
     </div>
     <div class="job-row-meta">
       <span class="pill">${escapeHtml(sourceLabel)}</span>
+      <span class="pill">${escapeHtml(lead.eligibility?.status || "Unknown")}</span>
       ${lead.match_rank ? `<span class="pill">#${lead.match_rank}</span>` : ""}
       ${hasEmail ? `<span class="pill pill-green">Email Ready</span>` : ""}
       ${hasRefs ? `<span class="pill">${lead.referrals.contacts.length} LinkedIn</span>` : ""}
@@ -401,13 +513,40 @@ function selectLead(leadId) {
   renderJobDetail(lead);
 }
 
+function safeHref(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? escapeHtml(url.href) : "#";
+  } catch { return "#"; }
+}
+
 function renderJobDetail(lead) {
   const job = lead.job || {};
   const title = job.role || "Job Opportunity";
   const company = job.company || "Company unspecified";
   const contactEmail = lead.contact_email || job.contact_email || "";
   const sourceUrl = Object.values(lead.sources || {})[0] || "";
-  const refs = lead.referrals;
+  const refs = lead.applied || lead.status === "Filed" ? {
+    contacts: [], dm_message: "Hi, I applied for " + (lead.job?.role || "the opening") + " at " + (lead.job?.company || "your company") + ". Who would be the right person to follow up with?",
+    connection_note: "Hi, I recently applied and would appreciate connecting to follow up."
+  } : lead.referrals;
+  const verification = lead.verification || {};
+  const himalayas = lead.source_records?.find(r => r.source === "Himalayas" && !r.withdrawn);
+  const listingUrl = himalayas?.application_url || (verification.status === "Open" && verification.official_application_url
+    ? verification.official_application_url
+    : lead.posting);
+  const listingLabel = himalayas ? "Apply via Himalayas" : verification.status === "Open" && verification.official_application_url
+    ? "Open Official Posting"
+    : "Open Listing";
+  const sourceRecords = lead.source_records || [];
+  const sourceRows = sourceRecords.length
+    ? sourceRecords.map(source => `
+        <li>${safeHref(source.source_url) === "#" ? escapeHtml(source.media_id ? "Telegram screenshot" : source.source) : `<a href="${safeHref(source.source_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(source.source || "Source")} ↗</a>`}
+          ${source.attribution && source.attribution !== source.source ? `<span class="help-text"> · ${escapeHtml(source.attribution)}</span>` : ""}
+        </li>`).join("")
+    : (lead.forum_url
+      ? `<li><a href="${safeHref(lead.forum_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(lead.forum || "Job directory")} ↗</a></li>`
+      : "");
 
   const missingQuestions = (lead.questions || []).map((q, qIdx) => {
     const val = lead.answers?.[q.label] || lead.filled_answers?.[q.label] || queueState?.profile?.[q.label] || "";
@@ -428,15 +567,17 @@ function renderJobDetail(lead) {
           ${job.location ? ` · ${escapeHtml(job.location)}` : ""}
           ${job.deadline ? ` · Deadline: ${escapeHtml(job.deadline)}` : ""}
         </div>
-        ${lead.match_reasons?.length ? `<div class="help-text" style="margin-top:4px;">Match: ${escapeHtml(lead.match_reasons.join(", "))}</div>` : ""}
+        ${lead.match_reasons?.length ? `<div class="help-text" style="margin-top:4px;">Match: ${escapeHtml((lead.fit_evidence || lead.match_reasons).join(", "))}</div>` : ""}
       </div>
       <div class="detail-actions">
-        ${lead.posting ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(lead.posting)}" target="_blank" rel="noopener noreferrer">Open Posting ↗</a>` : `<button type="button" class="btn btn-secondary btn-sm" onclick="promptSetPosting('${escapeHtml(lead.id)}')">Set Posting URL</button>`}
+        <button type="button" class="btn btn-ghost btn-sm" id="editJobRole">Edit role</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="editJobLocation">Edit location</button>
+        ${listingUrl ? `<a class="btn btn-primary btn-sm" href="${safeHref(listingUrl)}" target="_blank" rel="noopener noreferrer">${listingLabel} ↗</a>` : `<button type="button" class="btn btn-secondary btn-sm" onclick="promptSetPosting(${escapeHtml(JSON.stringify(lead.id))})">Set Posting URL</button>`}
         ${lead.status === "Open" || lead.status === "Check confirmation"
-          ? `<button type="button" class="btn btn-success btn-sm" onclick="markLeadFiled('${escapeHtml(lead.id)}')">Mark Applied</button>
-             <button type="button" class="btn btn-secondary btn-sm" onclick="quickEditLead('${escapeHtml(lead.id)}', 'snooze')">Snooze 1d</button>
-             <button type="button" class="btn btn-ghost btn-sm" onclick="quickEditLead('${escapeHtml(lead.id)}', 'skip')">Skip</button>`
-          : `<button type="button" class="btn btn-secondary btn-sm" onclick="quickEditLead('${escapeHtml(lead.id)}', 'resume')">Reopen</button>`}
+          ? `<button type="button" class="btn btn-success btn-sm" onclick="markLeadFiled(${escapeHtml(JSON.stringify(lead.id))})">Mark Applied</button>
+             <button type="button" class="btn btn-secondary btn-sm" onclick="quickEditLead(${escapeHtml(JSON.stringify(lead.id))}, 'snooze')">Snooze 1d</button>
+             <button type="button" class="btn btn-ghost btn-sm" onclick="quickEditLead(${escapeHtml(JSON.stringify(lead.id))}, 'skip')">Skip</button>`
+          : lead.applied || lead.attempt ? "" : `<button type="button" class="btn btn-secondary btn-sm" onclick="quickEditLead(${escapeHtml(JSON.stringify(lead.id))}, 'resume')">Reopen</button>`}
       </div>
     </div>
 
@@ -448,12 +589,33 @@ function renderJobDetail(lead) {
 
     ${lead.excerpt ? `<div class="detail-excerpt">${escapeHtml(lead.excerpt)}</div>` : ""}
 
+    <section class="workbench-section">
+      <div class="workbench-head"><h4>Listing verification</h4>
+        <span class="pill ${verification.status === "Open" ? "pill-green" : "pill-amber"}">${escapeHtml(verification.status || "Unverified")}</span>
+      </div>
+      <p class="help-text">${escapeHtml(verification.evidence || "This link has not been checked against the employer's official listing.")}</p>
+      ${!himalayas && verification.official_application_url ? `<a class="btn btn-primary btn-sm" href="${safeHref(verification.official_application_url)}" target="_blank" rel="noopener noreferrer">Official application ↗</a>` : ""}
+      ${sourceRows ? `<ul class="help-text" style="margin:8px 0 0;padding-left:18px;">${sourceRows}</ul>` : ""}
+      ${lead.first_seen_at ? `<p class="help-text">First seen: ${escapeHtml(lead.first_seen_at)}${verification.last_verified_at ? ` · Last verified: ${escapeHtml(verification.last_verified_at)}` : ""}</p>` : ""}
+    </section>
+
+    <section class="workbench-section">
+      <h4>Mandatory requirements &amp; résumé review</h4>
+      <p>${escapeHtml(lead.eligibility?.status || "Unknown")} · ${escapeHtml([...(lead.eligibility?.matched || []), ...(lead.eligibility?.gaps || [])].join(" "))}</p>
+      <p class="help-text">${escapeHtml(Object.entries(queueState.candidate_facts || {}).map(([k, v]) => k + ": " + v.value + " (" + v.source + ")").join(" · "))}</p>
+      ${lead.status === "Open" ? `<label>Decision <select id="eligibilityDecision"><option>Unknown</option><option>Eligible</option><option>Ineligible</option></select></label>
+        <label>Evidence from the posting and current résumé<textarea id="reviewEvidence"></textarea></label>
+        <button type="button" class="btn btn-secondary btn-sm" id="reviewLead">Save decision and approve current résumé for this posting</button>
+        <label>Referral wait (days)<input type="number" min="1" max="90" value="3" id="waitDays"></label>
+        <button type="button" class="btn btn-secondary btn-sm" id="holdReferral">Referral first</button>
+        ${lead.referral_until ? `<button type="button" class="btn btn-secondary btn-sm" id="releaseReferral">Release wait ending ${escapeHtml(lead.referral_until)}</button>` : ""}` : ""}
+    </section>
     <!-- REFERRAL OUTREACH WORKBENCH -->
     <section class="workbench-section">
       <div class="workbench-head">
         <h4>LinkedIn Referrals · HRs &amp; Seniors at ${escapeHtml(company)}</h4>
         <div style="display:flex;gap:6px;">
-          <button type="button" class="btn btn-primary btn-sm" id="fetchRefsBtn" onclick="fetchReferrals('${escapeHtml(lead.id)}', ${Boolean(refs)})">
+          <button type="button" class="btn btn-primary btn-sm" id="fetchRefsBtn" onclick="fetchReferrals(${escapeHtml(JSON.stringify(lead.id))}, ${Boolean(refs)})">
             ${refs ? "Refresh People" : "Find HR &amp; Seniors"}
           </button>
         </div>
@@ -464,7 +626,7 @@ function renderJobDetail(lead) {
       </div>
     </section>
 
-    <!-- DIRECT EMAIL APPLICATION -->
+    ${lead.status === "Open" ? `
     <section class="workbench-section">
       <div class="workbench-head">
         <h4>Direct Email Application (Attaches Stored Resume)</h4>
@@ -474,8 +636,8 @@ function renderJobDetail(lead) {
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
         <input id="leadContactEmail" type="email" value="${escapeHtml(contactEmail)}" placeholder="Hiring email (e.g. careers@company.com)"
                style="flex:1 1 210px;background:var(--bg-surface);border:1px solid var(--border);border-radius:7px;padding:7px 10px;color:var(--text-main);font:inherit;font-size:13px;">
-        <button type="button" class="btn btn-secondary btn-sm" onclick="saveLeadEmail('${escapeHtml(lead.id)}')">Save Email</button>
-        <button type="button" class="btn btn-primary btn-sm" onclick="loadEmailDraft('${escapeHtml(lead.id)}')">Draft &amp; Preview Email</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="saveLeadEmail(${escapeHtml(JSON.stringify(lead.id))})">Save Email</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="loadEmailDraft(${escapeHtml(JSON.stringify(lead.id))})">Draft &amp; Preview Email</button>
       </div>
 
       <div id="emailComposerBox" class="hidden" style="display:grid;gap:8px;">
@@ -485,21 +647,22 @@ function renderJobDetail(lead) {
           <span id="emailAttachInfo" class="help-text"></span>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <a id="openInGmailBtn" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noopener noreferrer" onclick="updateGmailLink()">Open in Gmail ↗</a>
-            <button type="button" class="btn btn-primary btn-sm" id="sendAppEmailBtn" onclick="sendApplicationEmailNow('${escapeHtml(lead.id)}')">Send Email with Resume</button>
+            <button type="button" class="btn btn-primary btn-sm" id="sendAppEmailBtn" onclick="sendApplicationEmailNow(${escapeHtml(JSON.stringify(lead.id))})">Send Email with Resume</button>
           </div>
         </div>
       </div>
     </section>
 
+    ` : ""}
     <!-- LINKS & FORM ANSWERS -->
     <section class="workbench-section">
       <div class="workbench-head">
         <h4>Posting &amp; Autofill</h4>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          ${sourceUrl ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">Source Reel ↗</a>` : ""}
-          ${lead.forum_url && lead.forum_url !== lead.posting ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(lead.forum_url)}" target="_blank" rel="noopener noreferrer">Forum Post ↗</a>` : ""}
-          <button type="button" class="btn btn-secondary btn-sm" onclick="promptSetPosting('${escapeHtml(lead.id)}')">Edit Posting URL</button>
-          ${lead.posting ? `<button type="button" class="btn btn-secondary btn-sm" onclick="saveDraftById('${escapeHtml(lead.id)}')">Autofill Draft</button>` : ""}
+          ${sourceUrl ? `<a class="btn btn-ghost btn-sm" href="${safeHref(sourceUrl)}" target="_blank" rel="noopener noreferrer">Source Reel ↗</a>` : ""}
+          ${lead.forum_url && lead.forum_url !== lead.posting ? `<a class="btn btn-ghost btn-sm" href="${safeHref(lead.forum_url)}" target="_blank" rel="noopener noreferrer">Forum Post ↗</a>` : ""}
+          <button type="button" class="btn btn-secondary btn-sm" onclick="promptSetPosting(${escapeHtml(JSON.stringify(lead.id))})">Edit Posting URL</button>
+          ${lead.status === "Open" && /^https:\/\/(?:job-boards|boards)\.greenhouse\.io\//i.test(lead.posting) ? `<button type="button" class="btn btn-secondary btn-sm" onclick="saveDraftById(${escapeHtml(JSON.stringify(lead.id))})">Autofill Draft</button>` : ""}
         </div>
       </div>
       ${(lead.candidates || []).length && !lead.posting ? `
@@ -507,13 +670,31 @@ function renderJobDetail(lead) {
           ${(lead.candidates || []).map((c, cIdx) => `<button type="button" class="btn btn-secondary btn-sm" onclick="useCandidatePostingByIndex(${cIdx})">Use ${escapeHtml(c.title)}</button>`).join("")}
         </div>
       ` : ""}
+      ${lead.posting && !/https:\/\/(?:job-boards|boards)\.greenhouse\.io\//i.test(lead.posting) ? '<p class="help-text">Apply on the employer site. This provider supports manual applications.</p>' : ""}
       ${missingQuestions || `<p class="help-text">No Greenhouse form questions pending. Use the buttons above to open or track this posting.</p>`}
     </section>
   `;
+  const edit = (action, data) => changeLeadById(lead.id, action, data).catch(err => showToast(err.message));
+  for (const [id, field] of [["editJobRole", "role"], ["editJobLocation", "location"]]) {
+    document.getElementById(id).onclick = () => {
+      const value = prompt("Job " + field, job[field] || "");
+      if (value?.trim()) edit(field, {value});
+    };
+  }
+  const review = document.getElementById("reviewLead");
+  if (review) review.onclick = () => edit("review", {review_version: lead.review_version, label: document.getElementById("eligibilityDecision").value, value: document.getElementById("reviewEvidence").value});
+  const hold = document.getElementById("holdReferral");
+  if (hold) hold.onclick = () => edit("referral_first", {value: document.getElementById("waitDays").value});
+  const release = document.getElementById("releaseReferral");
+  if (release) release.onclick = () => edit("release", {});
+
 }
 
 function renderReferralsInner(lead) {
-  const refs = lead.referrals;
+  const refs = lead.applied || lead.status === "Filed" ? {
+    contacts: [], dm_message: "Hi, I applied for " + (lead.job?.role || "the opening") + " at " + (lead.job?.company || "your company") + ". Who would be the right person to follow up with?",
+    connection_note: "Hi, I recently applied and would appreciate connecting to follow up."
+  } : lead.referrals;
   const rawCompany = (lead.job?.company || "").trim();
   const missingCompany = !rawCompany || /^(?:unknown|unspecified|company unspecified)$/i.test(rawCompany);
   const company = missingCompany ? "" : rawCompany;
@@ -521,7 +702,7 @@ function renderReferralsInner(lead) {
   const companyMissingBox = missingCompany ? `
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
       <input id="leadCompanyInput" placeholder="Set company name for LinkedIn search (e.g. Stripe)" style="flex:1 1 200px;background:var(--bg-surface);border:1px solid var(--border);border-radius:7px;padding:6px 10px;color:var(--text-main);font:inherit;font-size:12.5px;">
-      <button type="button" class="btn btn-secondary btn-sm" onclick="saveLeadCompany('${escapeHtml(lead.id)}')">Save Company</button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="saveLeadCompany(${escapeHtml(JSON.stringify(lead.id))})">Save Company</button>
     </div>
   ` : "";
   const fallbackHrUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent((company ? company + " " : "") + "recruiter OR HR OR talent acquisition")}`;
@@ -542,15 +723,16 @@ function renderReferralsInner(lead) {
   const selectedIdx = typeof refs.selected_index === "number" ? refs.selected_index : 0;
   const contactsHtml = contacts.length
     ? `<div class="contacts-grid">${contacts.map((c, idx) => `
-        <div class="contact-card ${idx === selectedIdx ? "active" : ""}" onclick="selectReferralContact('${escapeHtml(lead.id)}', ${idx})">
+        <div class="contact-card ${idx === selectedIdx ? "active" : ""}" onclick="selectReferralContact(${escapeHtml(JSON.stringify(lead.id))}, ${idx})">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <span class="contact-name">${escapeHtml(c.name)}</span>
             <span class="pill ${c.category.includes("HR") ? "pill-green" : "pill-blue"}">${escapeHtml(c.category.includes("HR") ? "HR" : "Senior")}</span>
           </div>
           <div class="contact-role">${escapeHtml(c.title || "")}</div>
+          <p class="help-text">${escapeHtml([c.relevance, c.confidence && c.confidence + " confidence", c.evidence].filter(Boolean).join(" · "))}</p>
           <div class="contact-links">
             <span class="help-text">${idx === selectedIdx ? "Selected for draft" : "Click to personalize"}</span>
-            <a href="${escapeHtml(c.linkedin_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">LinkedIn ↗</a>
+            <a href="${safeHref(c.public_profile || c.linkedin_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">LinkedIn ↗</a>
           </div>
         </div>
       `).join("")}</div>`
@@ -562,14 +744,14 @@ function renderReferralsInner(lead) {
     ${companyMissingBox}
     ${contactsHtml}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-      <a class="btn btn-secondary btn-sm" href="${escapeHtml(refs.hr_search_url || fallbackHrUrl)}" target="_blank" rel="noopener noreferrer">Browse HRs on LinkedIn ↗</a>
-      <a class="btn btn-secondary btn-sm" href="${escapeHtml(refs.seniors_search_url || fallbackSrUrl)}" target="_blank" rel="noopener noreferrer">Browse Seniors on LinkedIn ↗</a>
+      <a class="btn btn-secondary btn-sm" href="${safeHref(refs.hr_search_url || fallbackHrUrl)}" target="_blank" rel="noopener noreferrer">Browse HRs on LinkedIn ↗</a>
+      <a class="btn btn-secondary btn-sm" href="${safeHref(refs.seniors_search_url || fallbackSrUrl)}" target="_blank" rel="noopener noreferrer">Browse Seniors on LinkedIn ↗</a>
     </div>
     <div class="draft-box">
       <div class="draft-tabs">
         <div class="status-segmented">
-          <button type="button" class="seg-btn ${referralMode === "dm" ? "active" : ""}" onclick="switchReferralMode('${escapeHtml(lead.id)}', 'dm')">DM / InMail</button>
-          <button type="button" class="seg-btn ${referralMode === "note" ? "active" : ""}" onclick="switchReferralMode('${escapeHtml(lead.id)}', 'note')">Connection Note (&lt;300 chars)</button>
+          <button type="button" class="seg-btn ${referralMode === "dm" ? "active" : ""}" onclick="switchReferralMode(${escapeHtml(JSON.stringify(lead.id))}, 'dm')">DM / InMail</button>
+          <button type="button" class="seg-btn ${referralMode === "note" ? "active" : ""}" onclick="switchReferralMode(${escapeHtml(JSON.stringify(lead.id))}, 'note')">Connection Note (&lt;300 chars)</button>
         </div>
         <button type="button" class="btn btn-primary btn-sm" onclick="copyReferralDraft()">Copy Message</button>
       </div>
@@ -870,6 +1052,7 @@ async function pollMorning() {
 }
 setInterval(pollMorning, 60000);
 
+document.getElementById("jobFilter").onchange = renderApplicationList;
 leadQuery.oninput = renderApplicationList;
 leadStatus.onchange = renderApplicationList;
 
@@ -886,12 +1069,19 @@ applicantForm.addEventListener("submit", async event => {
       method: "PUT",
       body: JSON.stringify({
         profile,
+        lever_boards: String(fields.get("lever_boards")).split(",").map(s => s.trim()).filter(Boolean),
+        ashby_boards: String(fields.get("ashby_boards")).split(",").map(s => s.trim()).filter(Boolean),
+        disabled_sources: queueState.feed_names.filter(name => !fields.getAll("feed").includes(name)),
+        retention_days: Number(fields.get("retention_days")),
+        telegram_matches: fields.has("telegram_matches"),
+        email_recipient: fields.get("email_recipient") || "",
         boards: String(fields.get("boards") || "").split(",").map(s => s.trim()).filter(Boolean),
         career_sites: String(fields.get("career_sites") || "").split(/[\n,]+/).map(s => s.trim()).filter(Boolean),
         role: fields.get("role") || "",
         skills: fields.get("skills") || "",
         location: fields.get("location") || "",
         forums_enabled: fields.has("forums_enabled"),
+        himalayas_enabled: fields.has("himalayas_enabled"),
         submit: fields.has("auto_submit"),
         auto_email_apply: fields.has("auto_email_apply"),
         smtp_host: fields.get("smtp_host") || "",

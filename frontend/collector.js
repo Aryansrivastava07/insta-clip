@@ -100,6 +100,19 @@ async function refreshCollector(manual = false) {
     item.textContent = "Saved · " + new Date(Number(share.received_ms)).toLocaleString() + " · " +
       (share.title || "Details unavailable") + " ";
     if (share.url) item.append(externalLink("Open shared media", share.url));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn btn-ghost btn-sm";
+    remove.textContent = "Delete capture";
+    remove.onclick = async () => {
+      if (!confirm("Delete this Telegram capture from the collection?")) return;
+      try {
+        await collectorApi("/shares/" + encodeURIComponent(share.event_key), {method: "DELETE"});
+        await refreshCollector();
+        await loadApplications();
+      } catch (err) { showToast(err.message); }
+    };
+    item.append(remove);
     return item;
   });
   ctl("Shares").replaceChildren(...items);
